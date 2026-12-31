@@ -1,11 +1,17 @@
 package dnsudp
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"net"
 	"net/netip"
 	"testing"
+	"time"
+
+	"github.com/pires/go-proxyproto"
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 func TestRespondOutcomes(t *testing.T) {
@@ -102,4 +108,110 @@ func contains(haystack, needle []byte) bool {
 		}
 	}
 	return false
+}
+
+func TestRespondToEDNSQueryIsWellFormed(t *testing.T) {
+	source := &net.UDPAddr{IP: net.ParseIP("100.64.0.2"), Port: 53}
+	for _, test := range []struct {
+		name     string
+		decision Decision
+		typeCode dnsmessage.Type
+		answers  int
+	}{
+		{"address", Decision{Outcome: Address, Address: netip.MustParseAddr("10.254.0.1")}, dnsmessage.TypeA, 1},
+		{"NODATA", Decision{Outcome: Address}, dnsmessage.TypeAAAA, 0},
+		{"PTR", Decision{Outcome: PTR, PTRName: "app.example.com"}, dnsmessage.TypePTR, 1},
+		{"SERVFAIL", Decision{Outcome: Unavailable}, dnsmessage.TypeA, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := Server{Decide: func(context.Context, netip.Addr, Question) Decision { return test.decision }}
+			response, _ := server.Respond(context.Background(), ednsQuery(t, test.typeCode), source)
+			var message dnsmessage.Message
+			if err := message.Unpack(response); err != nil {
+				t.Fatalf("malformed response %x: %v", response, err)
+			}
+			if len(message.Answers) != test.answers || len(message.Additionals) != 0 {
+				t.Fatalf("answers/additionals = %d/%d", len(message.Answers), len(message.Additionals))
+			}
+		})
+	}
+}
+
+func TestPassthroughClientIdentity(t *testing.T) {
+	for _, proxied := range []bool{false, true} {
+		upstream, listener, client := listenUDP(t), listenUDP(t), listenUDP(t)
+		server := Server{
+			Decide:        func(context.Context, netip.Addr, Question) Decision { return Decision{Outcome: Passthrough} },
+			Upstream:      upstream.LocalAddr().(*net.UDPAddr),
+			ProxyProtocol: proxied,
+		}
+		go server.Serve(context.Background(), listener)
+		request := ednsQuery(t, dnsmessage.TypeA)
+		if _, err := client.WriteTo(request, listener.LocalAddr()); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 65535)
+		n, gateway, err := upstream.ReadFrom(buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var want []byte
+		if proxied {
+			if want, err = proxyproto.HeaderProxyFromAddrs(2, client.LocalAddr(), listener.LocalAddr()).Format(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if want = append(want, request...); string(buf[:n]) != string(want) {
+			t.Fatalf("proxied=%v: upstream received %x, want %x", proxied, buf[:n], want)
+		}
+		if _, err := upstream.WriteTo([]byte("reply"), gateway); err != nil {
+			t.Fatal(err)
+		}
+		if n, _, err = client.ReadFrom(buf); err != nil || string(buf[:n]) != "reply" {
+			t.Fatalf("client received %q, %v", buf[:n], err)
+		}
+	}
+}
+
+func TestProxyHeaderKeepsClientOnWildcardListener(t *testing.T) {
+	encoded, err := proxyHeader(&net.UDPAddr{IP: net.ParseIP("100.64.1.2"), Port: 4242}, &net.UDPAddr{IP: net.IPv6unspecified, Port: 53})
+	if err != nil {
+		t.Fatal(err)
+	}
+	header, err := proxyproto.Read(bufio.NewReader(bytes.NewReader(encoded)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := header.SourceAddr.String(); !header.Command.IsProxy() || got != "100.64.1.2:4242" {
+		t.Fatalf("command/source = %v/%s", header.Command, got)
+	}
+}
+
+func listenUDP(t *testing.T) net.PacketConn {
+	t.Helper()
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	return conn
+}
+
+func ednsQuery(t *testing.T, typeCode dnsmessage.Type) []byte {
+	t.Helper()
+	var option dnsmessage.ResourceHeader
+	if err := option.SetEDNS0(1232, dnsmessage.RCodeSuccess, false); err != nil {
+		t.Fatal(err)
+	}
+	message := dnsmessage.Message{
+		Header:      dnsmessage.Header{ID: 1, RecursionDesired: true},
+		Questions:   []dnsmessage.Question{{Name: dnsmessage.MustNewName("app.example.com."), Type: typeCode, Class: dnsmessage.ClassINET}},
+		Additionals: []dnsmessage.Resource{{Header: option, Body: &dnsmessage.OPTResource{}}},
+	}
+	packed, err := message.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return packed
 }

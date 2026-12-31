@@ -115,9 +115,12 @@ They guys at Tailscale are _smart_ - they made a policy engine that is extensibl
   // "database": "postgres://domain_gateway:secret@db.example:5432/domain_gateway?sslmode=require",
   "database": "sqlite://./dgw.db",
 
-  // Optional egress fallback resolver (host[:port]; port defaults to 53). A gateway-visible NodeAttr upstreamDNS
-  // wins. "system" uses the host's non-Tailscale resolver.
-  "upstream_resolver": "system", // Defaults "system" on DNS, or to Tailscale's configured DNS on Egress
+  // Fallback resolver for both roles: host[:port] (port defaults to 53), or
+  // "system" for the host's non-Tailscale resolver. Precedence is
+  // Resource > Grant > NodeAttr > this value. DNS passthrough has no matching
+  // resource or grant, so only the last two apply there. The DNS role also
+  // accepts proxy://host[:port]; see "Client identity".
+  "upstream_resolver": "system",
 
   // Backend resolver transport in tsnet mode: auto uses tailnet only when
   // an active peer subnet route contains the resolver IP; otherwise
@@ -172,6 +175,33 @@ DNS (obviously) handles DNS queries and handles mapping of domains to "Synthetic
 ```shell
 domain-gateway dns -config ./dns.json
 ```
+
+#### Client identity
+Passthrough queries normally reach the upstream from this host's address. Use a
+`proxy://host[:port]` upstream to send a PROXY protocol v2 header that preserves
+the client's Tailscale address for split-horizon answers and query logs. It is
+accepted in the DNS node's `upstreamDNS` NodeAttr or in `upstream_resolver`:
+
+```jsonc
+"upstreamDNS": "proxy://192.0.2.53:533"
+```
+
+Egress lookups have no client query, so egress refuses to start with a `proxy://`
+resolver and grants containing one are ignored. Give DNS nodes their own NodeAttr
+target. Resolver changes take effect when the daemon restarts.
+
+The upstream must expect the header. dnsdist requires it on a proxied listener,
+so use a dedicated port and trust the address domain-gateway connects from:
+
+```lua
+setLocal("0.0.0.0:53", {enableProxyProtocol=false})
+addLocal("0.0.0.0:533", {enableProxyProtocol=true})
+setProxyProtocolACL({"192.0.2.10/32"})
+```
+
+Backends with `useClientSubnet=true` then receive the client as EDNS Client
+Subnet, and DoH backends with `addXForwardedHeaders=true` receive it as
+`X-Forwarded-For`.
 
 ### Egress
 Egress receives traffic destined for a Synthetic IP, consults DNS to map it back to a domain, resolves the real IP, and forwards the connection. It is stateless (aside from the actual connections running through it) and should be HA-capable as well.

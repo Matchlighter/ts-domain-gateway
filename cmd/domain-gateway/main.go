@@ -126,7 +126,7 @@ func parseCommand(args []string) (command, error) {
 	fs.StringVar(&c.TailscaledSocket, "tailscaled-socket", c.TailscaledSocket, "tailscaled LocalAPI socket")
 	fs.StringVar(&c.Database, "database", c.Database, "allocation database URL (sqlite:// or postgres://)")
 	fs.StringVar(&c.AllocationLease, "allocation-lease", c.AllocationLease, "synthetic allocation lease duration")
-	fs.StringVar(&c.UpstreamResolver, "upstream-resolver", c.UpstreamResolver, "egress fallback DNS resolver (host[:port] or system)")
+	fs.StringVar(&c.UpstreamResolver, "upstream-resolver", c.UpstreamResolver, "fallback DNS resolver (host[:port] or system; the dns role also accepts proxy://host[:port])")
 	fs.StringVar(&c.TSNet.Dir, "tsnet-dir", c.TSNet.Dir, "tsnet state directory")
 	fs.StringVar(&c.TSNet.Hostname, "tsnet-hostname", c.TSNet.Hostname, "tsnet hostname")
 	fs.StringVar(&c.TSNet.AuthKey, "tsnet-auth-key", c.TSNet.AuthKey, "tsnet auth key")
@@ -147,6 +147,11 @@ func parseCommand(args []string) (command, error) {
 	if args[0] == "dns" && c.Egress != nil {
 		return command{}, fmt.Errorf("egress assignment is only valid for the egress role")
 	}
+	if args[0] == "dns" && c.UpstreamResolver != "" {
+		if _, ok := domain.NormalizeDNSUpstream(c.UpstreamResolver); !ok {
+			return command{}, fmt.Errorf("invalid upstream_resolver %q (want [%s]host[:port] or system)", c.UpstreamResolver, domain.ProxyScheme)
+		}
+	}
 	if args[0] == "egress" {
 		if _, err := egressGateways(c, ""); err != nil {
 			return command{}, err
@@ -160,7 +165,7 @@ func parseCommand(args []string) (command, error) {
 		if _, _, err := egressPTRResolver(c); err != nil {
 			return command{}, err
 		}
-		if _, err := configuredResolver(c.UpstreamResolver); err != nil {
+		if _, err := configuredResolver(selectedResolver(c, domain.NodeConfig{})); err != nil {
 			return command{}, err
 		}
 	}
@@ -172,40 +177,51 @@ func parseCommand(args []string) (command, error) {
 	return command{Role: args[0], Transport: *mode, Config: c}, nil
 }
 
-// configuredResolver validates the local egress fallback. Capability
-// resolvers are validated separately because they must never select system.
+// configuredResolver validates an egress resolver. Egress lookups have no DNS
+// client to identify, so the DNS-only proxy:// scheme is rejected.
 func configuredResolver(resolver string) (string, error) {
-	if resolver == "" || domain.IsSystemResolver(resolver) {
-		return resolver, nil
+	if strings.HasPrefix(resolver, domain.ProxyScheme) {
+		return "", fmt.Errorf("upstream resolver %q: %s is only valid for the dns role; scope the NodeAttr to DNS nodes", resolver, domain.ProxyScheme)
 	}
-	host, port, err := net.SplitHostPort(resolver)
-	if err != nil {
-		if !strings.Contains(resolver, ":") || net.ParseIP(resolver) != nil {
-			return net.JoinHostPort(resolver, "53"), nil
-		}
-		return "", fmt.Errorf("invalid upstream_resolver %q (want host[:port] or system)", resolver)
+	normalized, ok := domain.NormalizeResolver(resolver)
+	if !ok {
+		return "", fmt.Errorf("invalid upstream resolver %q (want host[:port] or system)", resolver)
 	}
-	if host == "" || port == "" {
-		return "", fmt.Errorf("invalid upstream_resolver %q (want host[:port] or system)", resolver)
+	return normalized, nil
+}
+
+// selectedResolver applies the precedence shared by both roles: NodeAttr, then
+// the local upstream_resolver, then the host's system resolver.
+func selectedResolver(c config, nodeConfig domain.NodeConfig) string {
+	if nodeConfig.HasUpstreamDNS {
+		return nodeConfig.UpstreamDNS
 	}
-	if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
-		return "", fmt.Errorf("invalid upstream_resolver %q (want host[:port] or system)", resolver)
+	if c.UpstreamResolver != "" {
+		return c.UpstreamResolver
 	}
-	return net.JoinHostPort(host, port), nil
+	return "system"
+}
+
+// dnsUpstream returns the DNS role's passthrough endpoint and whether it
+// expects a PROXY protocol header.
+func dnsUpstream(c config, nodeConfig domain.NodeConfig) (string, bool, error) {
+	selected := selectedResolver(c, nodeConfig)
+	upstream, ok := domain.NormalizeDNSUpstream(selected)
+	if !ok {
+		return "", false, fmt.Errorf("invalid upstream resolver %q (want [%s]host[:port] or system)", selected, domain.ProxyScheme)
+	}
+	if domain.IsSystemResolver(upstream) {
+		upstream, err := systemUpstream()
+		return upstream, false, err
+	}
+	endpoint, proxied := strings.CutPrefix(upstream, domain.ProxyScheme)
+	return endpoint, proxied, nil
 }
 
 // egressBackendResolver applies the non-capability part of egress resolver
-// precedence. An explicitly visible gateway NodeAttr wins over the local
-// fallback; "system" always means the host's non-Tailscale resolver.
+// precedence; "system" always means the host's non-Tailscale resolver.
 func egressBackendResolver(c config, nodeConfig domain.NodeConfig) (string, bool, error) {
-	resolver := c.UpstreamResolver
-	if nodeConfig.HasUpstreamDNS {
-		resolver = nodeConfig.UpstreamDNS
-	}
-	if resolver == "" {
-		resolver = "system"
-	}
-	resolver, err := configuredResolver(resolver)
+	resolver, err := configuredResolver(selectedResolver(c, nodeConfig))
 	if err != nil {
 		return "", false, err
 	}
@@ -398,18 +414,6 @@ func configPath(args []string) (string, error) {
 	return filepath.Clean(path), nil
 }
 
-func dnsGateways(nodeConfig domain.NodeConfig) (map[string]domain.Gateway, string, error) {
-	upstream := nodeConfig.UpstreamDNS
-	var err error
-	if domain.IsSystemResolver(upstream) {
-		upstream, err = systemUpstream()
-		if err != nil {
-			return nil, "", err
-		}
-	}
-	return map[string]domain.Gateway{}, upstream, nil
-}
-
 func newTSNet(c config) (*tsnet.Server, error) {
 	if c.TSNet.Dir == "" {
 		return nil, fmt.Errorf("tsnet.dir is required for userspace mode")
@@ -551,7 +555,7 @@ func runDNS(ctx context.Context, c config, transport string) {
 	if tailnet.NodeConfigErr != nil {
 		log.Fatal("missing or invalid domain-gateway NodeAttr: ", tailnet.NodeConfigErr)
 	}
-	gs, upstream, err := dnsGateways(tailnet.NodeConfig)
+	upstream, proxied, err := dnsUpstream(c, tailnet.NodeConfig)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -567,7 +571,7 @@ func runDNS(ctx context.Context, c config, transport string) {
 	if c.AllocationLease != "" {
 		lease, _ = time.ParseDuration(c.AllocationLease)
 	}
-	s := &domain.Service{Identity: tailnet.Identity, Gateways: gs, Allocations: alloc, Lifecycle: &domain.AllocationLifecycle{Allocator: alloc, Store: store, Lease: lease}}
+	s := &domain.Service{Identity: tailnet.Identity, Gateways: map[string]domain.Gateway{}, Allocations: alloc, Lifecycle: &domain.AllocationLifecycle{Allocator: alloc, Store: store, Lease: lease}}
 	conn, err := tailnet.listenUDP(dnsListenAddress(c.Listen, tailnet.IP))
 	if err != nil {
 		log.Fatal(err)
@@ -575,7 +579,8 @@ func runDNS(ctx context.Context, c config, transport string) {
 	defer conn.Close()
 	upstreamAddr := mustAddr(upstream)
 	(dnsudp.Server{
-		Upstream: upstreamAddr,
+		Upstream:      upstreamAddr,
+		ProxyProtocol: proxied,
 		Decide: func(ctx context.Context, source netip.Addr, question dnsudp.Question) dnsudp.Decision {
 			if question.Type == dnsudp.TypePTR {
 				if synthetic, reverse := dnsudp.ReverseIPv4(question.Name); reverse {

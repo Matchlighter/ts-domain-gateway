@@ -183,12 +183,15 @@ func validPorts(ports []string) bool {
 	return true
 }
 
-// normalizeResolver accepts a concrete DNS endpoint with an optional port, or
+// NormalizeResolver accepts a concrete DNS endpoint with an optional port, or
 // the fixed system sentinel. It returns an address suitable for net.Dial so
 // policy must never turn an unvalidated string into an outbound connection.
-func normalizeResolver(resolver string) (string, bool) {
+func NormalizeResolver(resolver string) (string, bool) {
 	if IsSystemResolver(resolver) {
 		return resolver, true
+	}
+	if resolver == "" {
+		return "", false
 	}
 	host, port, err := net.SplitHostPort(resolver)
 	if err != nil {
@@ -227,7 +230,7 @@ func Parse(capmap map[string]json.RawMessage) []Grant {
 		}
 		valid := true
 		if g.UpstreamDNS != "" {
-			g.UpstreamDNS, valid = normalizeResolver(g.UpstreamDNS)
+			g.UpstreamDNS, valid = NormalizeResolver(g.UpstreamDNS)
 		}
 		for i := range g.Resources {
 			d := strings.ToLower(strings.TrimSuffix(g.Resources[i].Domain, "."))
@@ -242,7 +245,7 @@ func Parse(capmap map[string]json.RawMessage) []Grant {
 			valid = valid && validPorts(g.Resources[i].IP)
 			if g.Resources[i].UpstreamDNS != "" {
 				var resolverValid bool
-				g.Resources[i].UpstreamDNS, resolverValid = normalizeResolver(g.Resources[i].UpstreamDNS)
+				g.Resources[i].UpstreamDNS, resolverValid = NormalizeResolver(g.Resources[i].UpstreamDNS)
 				valid = valid && resolverValid
 			}
 		}

@@ -254,12 +254,50 @@ func TestParseCommandRejectsRemovedEgressTag(t *testing.T) {
 	}
 }
 
-func TestDNSGatewaysDoNotConfigureRoutes(t *testing.T) {
-	got, _, err := dnsGateways(domain.NodeConfig{UpstreamDNS: "127.0.0.1:53"})
-	if err != nil {
+func TestDNSUpstreamPrecedence(t *testing.T) {
+	nodeAttr := func(upstream string) domain.NodeConfig {
+		return domain.NodeConfig{UpstreamDNS: upstream, HasUpstreamDNS: true}
+	}
+	missing := domain.NodeConfig{UpstreamDNS: "system"}
+	for _, test := range []struct {
+		name, local string
+		node        domain.NodeConfig
+		want        string
+		proxied     bool
+	}{
+		{"config", "192.0.2.10", missing, "192.0.2.10:53", false},
+		{"proxied config", "proxy://192.0.2.10:533", missing, "192.0.2.10:533", true},
+		{"NodeAttr over config", "proxy://192.0.2.10:533", nodeAttr("192.0.2.11:53"), "192.0.2.11:53", false},
+		{"proxied NodeAttr over config", "192.0.2.10", nodeAttr("proxy://192.0.2.11:533"), "192.0.2.11:533", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got, proxied, err := dnsUpstream(config{UpstreamResolver: test.local}, test.node)
+			if err != nil || got != test.want || proxied != test.proxied {
+				t.Fatalf("upstream = %q, proxied=%v, err=%v", got, proxied, err)
+			}
+		})
+	}
+}
+
+func TestProxyUpstreamIsDNSOnly(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"upstream_resolver":"proxy://192.0.2.10:533"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 0 {
-		t.Fatalf("DNS gateway routes = %v, want none", got)
+	if _, err := parseCommand([]string{"dns", "-config", path}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parseCommand([]string{"dns", "-config", path, "-upstream-resolver", "proxy://system"}); err == nil {
+		t.Fatal("accepted proxy://system")
+	}
+	if err := os.WriteFile(path, []byte(`{"upstream_resolver":"proxy://192.0.2.10:533","egress":{"ranges":["10.254.0.0/18"]}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parseCommand([]string{"egress", "-config", path}); err == nil || !strings.Contains(err.Error(), "only valid for the dns role") {
+		t.Fatalf("egress config error = %v", err)
+	}
+	node := domain.NodeConfig{UpstreamDNS: "proxy://192.0.2.10:533", HasUpstreamDNS: true}
+	if _, _, err := egressBackendResolver(config{}, node); err == nil || !strings.Contains(err.Error(), "only valid for the dns role") {
+		t.Fatalf("egress NodeAttr error = %v", err)
 	}
 }

@@ -4,11 +4,15 @@ package dnsudp
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
+	"log"
 	"net"
 	"net/netip"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/pires/go-proxyproto"
 )
 
 const (
@@ -50,6 +54,9 @@ type Decide func(context.Context, netip.Addr, Question) Decision
 type Server struct {
 	Decide   Decide
 	Upstream *net.UDPAddr
+	// ProxyProtocol prefixes forwarded queries with a PROXY protocol v2 header
+	// naming the original client. Upstream must be configured to expect it.
+	ProxyProtocol bool
 }
 
 // Serve reads requests until conn returns an error. At most 256 request
@@ -110,6 +117,14 @@ func (s Server) forward(listener net.PacketConn, request []byte, client net.Addr
 	if s.Upstream == nil {
 		return
 	}
+	if s.ProxyProtocol {
+		header, err := proxyHeader(client, listener.LocalAddr())
+		if err != nil {
+			log.Printf("dns passthrough: PROXY header for %v: %v", client, err)
+			return
+		}
+		request = append(header, request...)
+	}
 	conn, err := net.DialUDP("udp", nil, s.Upstream)
 	if err != nil {
 		return
@@ -123,6 +138,28 @@ func (s Server) forward(listener net.PacketConn, request []byte, client net.Addr
 	if n, err := conn.Read(buf); err == nil {
 		_, _ = listener.WriteTo(buf[:n], client)
 	}
+}
+
+// proxyHeader encodes client and the address it queried. A wildcard listener
+// may differ in family from the client, which PROXY protocol cannot express, so
+// the destination then becomes the client family's unspecified address.
+func proxyHeader(client, listener net.Addr) ([]byte, error) {
+	source, ok := client.(*net.UDPAddr)
+	if !ok {
+		return nil, fmt.Errorf("unsupported client address type %T", client)
+	}
+	destination, ok := listener.(*net.UDPAddr)
+	if !ok {
+		return nil, fmt.Errorf("unsupported listener address type %T", listener)
+	}
+	if (source.IP.To4() == nil) != (destination.IP.To4() == nil) {
+		unspecified := net.IPv6unspecified
+		if source.IP.To4() != nil {
+			unspecified = net.IPv4zero
+		}
+		destination = &net.UDPAddr{IP: unspecified, Port: destination.Port}
+	}
+	return proxyproto.HeaderProxyFromAddrs(2, source, destination).Format()
 }
 
 func parseQuestion(request []byte) (Question, int, bool) {
@@ -164,10 +201,18 @@ func sourceIP(source net.Addr) netip.Addr {
 	return addrPort.Addr()
 }
 
-func addressAnswer(request []byte, end int, ip netip.Addr) []byte {
-	response := make([]byte, end+16)
+// startResponse writes the header and echoed question into response. Record
+// counts start at zero because the request's additional records, notably an
+// EDNS OPT, are not copied.
+func startResponse(response, request []byte, end int) {
 	copy(response[:end], request[:end])
 	binary.BigEndian.PutUint16(response[2:4], 0x8000|(binary.BigEndian.Uint16(request[2:4])&0x0100))
+	clear(response[6:12])
+}
+
+func addressAnswer(request []byte, end int, ip netip.Addr) []byte {
+	response := make([]byte, end+16)
+	startResponse(response, request, end)
 	if ip.IsValid() {
 		binary.BigEndian.PutUint16(response[6:8], 1)
 		p := end
@@ -192,8 +237,7 @@ func serverFailure(request []byte, end int) []byte {
 func ptrAnswer(request []byte, end int, name string) []byte {
 	rdata := encodeName(name)
 	response := make([]byte, end+12+len(rdata))
-	copy(response[:end], request[:end])
-	binary.BigEndian.PutUint16(response[2:4], 0x8000|(binary.BigEndian.Uint16(request[2:4])&0x0100))
+	startResponse(response, request, end)
 	binary.BigEndian.PutUint16(response[6:8], 1)
 	p := end
 	response[p], response[p+1] = 0xc0, 0x0c

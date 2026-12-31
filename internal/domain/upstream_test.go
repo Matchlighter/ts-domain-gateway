@@ -114,3 +114,28 @@ func TestConflictingCapabilityRangesFailClosed(t *testing.T) {
 		t.Fatalf("conflicting ranges outcome = %v, want passthrough", outcome)
 	}
 }
+
+func TestProxyUpstreamIsNodeAttrOnly(t *testing.T) {
+	for upstream, want := range map[string]string{
+		"proxy://192.0.2.53":        "proxy://192.0.2.53:53",
+		"proxy://[2001:db8::1]:533": "proxy://[2001:db8::1]:533",
+		"proxy://system":            "",
+		"proxy://":                  "",
+		"proxy://192.0.2.53:0":      "",
+		"tls://192.0.2.53:853":      "",
+	} {
+		raw := json.RawMessage(`[{"upstreamDNS":"` + upstream + `"}]`)
+		got, ok := ConfigFromNodeAttrs(map[string]json.RawMessage{NodeConfigCapability: raw})
+		if ok != (want != "") || got.UpstreamDNS != want {
+			t.Errorf("NodeAttr %q = %q, %v; want %q", upstream, got.UpstreamDNS, ok, want)
+		}
+	}
+	for _, raw := range []string{
+		`[{"range":["10.254.0.0/29"],"upstreamDNS":"proxy://192.0.2.53","resources":[{"domain":"app.example.com"}]}]`,
+		`[{"range":["10.254.0.0/29"],"resources":[{"domain":"app.example.com","upstreamDNS":"proxy://192.0.2.53"}]}]`,
+	} {
+		if grants := Parse(map[string]json.RawMessage{Capability: json.RawMessage(raw)}); len(grants) != 0 {
+			t.Errorf("accepted proxied grant resolver: %s", raw)
+		}
+	}
+}
