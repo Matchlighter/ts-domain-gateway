@@ -37,11 +37,8 @@ func openTailnetTransport(ctx context.Context, c config, mode string, needIP boo
 		return transport, nil
 	}
 
-	server, err := newTSNet(c)
+	server, err := openTSNet(ctx, c)
 	if err != nil {
-		return tailnetTransport{}, err
-	}
-	if _, err := server.Up(ctx); err != nil {
 		return tailnetTransport{}, err
 	}
 	client, err := server.LocalClient()

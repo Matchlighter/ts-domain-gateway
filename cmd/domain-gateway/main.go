@@ -21,7 +21,6 @@ import (
 
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
-	"tailscale.com/tsnet"
 )
 
 type config struct {
@@ -412,24 +411,6 @@ func configPath(args []string) (string, error) {
 		}
 	}
 	return filepath.Clean(path), nil
-}
-
-func newTSNet(c config) (*tsnet.Server, error) {
-	if c.TSNet.Dir == "" {
-		return nil, fmt.Errorf("tsnet.dir is required for userspace mode")
-	}
-	authKey := c.TSNet.AuthKey
-	if authKey == "" {
-		authKey = os.Getenv("TS_AUTHKEY")
-	}
-	advertiseTags := c.TSNet.Tags
-	if authKey != "" {
-		// Headscale (correctly) takes tags from a tagged preauth key and
-		// rejects a duplicate client-side request. This also prevents a local
-		// process setting tags beyond those granted by its enrollment key.
-		advertiseTags = nil
-	}
-	return &tsnet.Server{Dir: c.TSNet.Dir, Hostname: c.TSNet.Hostname, AuthKey: authKey, ControlURL: c.TSNet.ControlURL, AdvertiseTags: advertiseTags}, nil
 }
 
 func runEgress(ctx context.Context, c config, transport string) {

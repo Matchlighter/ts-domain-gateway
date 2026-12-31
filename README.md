@@ -155,7 +155,8 @@ They guys at Tailscale are _smart_ - they made a policy engine that is extensibl
     "control_url": "https://headscale.example.com",
 
     // First-enrollment key. Prefer TS_AUTHKEY in the service environment
-    // rather than committing a key here; it is unnecessary after state exists.
+    // rather than committing a key here; it is ignored while the persisted login
+    // in dir is still accepted, so a stale key here is harmless.
     "auth_key": "",
 
     // Tags are requested only when no auth key is supplied. A tagged auth key

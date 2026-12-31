@@ -56,12 +56,35 @@ def nodes_ready(*expected):
         raise ValueError("nodes have not enrolled: want %s, have %s" % (expected, names))
 
 
-def auth_key(tag):
+def auth_key(tag, expiration="1h"):
     result = headscale(
-        "preauthkeys", "create", "--user", str(user_id()), "--reusable", "--expiration", "1h",
+        "preauthkeys", "create", "--user", str(user_id()), "--reusable", "--expiration", expiration,
         "--tags", tag, "--output", "json", capture=True,
     )
     return json.loads(result.stdout)["key"]
+
+
+def restart_with_key(service, role, key):
+    """Restart a service, keeping its tsnet state but replacing its auth key."""
+    compose("exec", "-T", "headscale", "sh", "-c", 'printf %s "$1" >"/auth/$2"', "sh", key, role)
+    compose("restart", service)
+
+
+def verify_auth_key_reuse():
+    """Registered nodes ignore stale keys; deleted nodes enroll again."""
+    expired = auth_key("tag:dns", "1s")
+    time.sleep(2)
+    restart_with_key("dns", "dns", expired)
+    # A rejected key is fatal within seconds; later probes prove DNS serves.
+    time.sleep(8)
+    if "dns" not in compose("ps", "--services", "--status", "running", capture=True).stdout.split():
+        raise RuntimeError("registered DNS node did not survive an expired auth key")
+
+    nodes = json.loads(headscale("nodes", "list", "--output", "json", capture=True).stdout)
+    gateway = next(node["id"] for node in nodes if node["givenName"] == "e2e-gateway")
+    headscale("nodes", "delete", "--identifier", str(gateway), "--force")
+    restart_with_key("gateway", "gateway1", auth_key("tag:gateway1"))
+    wait_for("gateway enrollment after deletion", lambda: nodes_ready("e2e-gateway"))
 
 
 def run_with_client(tag, probe):
@@ -89,6 +112,7 @@ def main():
     wait_for("DNS enrollment", lambda: nodes_ready("e2e-dns"))
     compose("up", "--detach", "--no-build", "gateway")
     wait_for("gateway enrollment", lambda: nodes_ready("e2e-gateway"))
+    verify_auth_key_reuse()
 
     # An authorized query creates the allocation before the denied lookup,
     # proving that authorization is evaluated at query time rather than merely
