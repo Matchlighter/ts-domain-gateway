@@ -106,6 +106,7 @@ def http(ip, tls=False):
         data += chunk
     conn.close()
     assert b"200" in data and b"upstream-ok" in data, data
+    return True
 
 
 def connect():

@@ -28,7 +28,7 @@ def wait_for(name, command, timeout=90):
     while time.monotonic() < deadline:
         try:
             return command()
-        except (subprocess.CalledProcessError, ValueError, KeyError, json.JSONDecodeError) as error:
+        except (subprocess.CalledProcessError, ValueError, KeyError, StopIteration) as error:
             last_error = error
             time.sleep(1)
     raise RuntimeError("timed out waiting for %s: %s" % (name, last_error))
@@ -49,11 +49,11 @@ def user_id():
     return next(user["id"] for user in users if user["name"] == "e2e")
 
 
-def base_nodes_ready():
+def nodes_ready(*expected):
     nodes = json.loads(headscale("nodes", "list", "--output", "json", capture=True).stdout)
     names = {node["givenName"] for node in nodes}
-    if not {"e2e-dns", "e2e-gateway"} <= names:
-        raise ValueError("base nodes have not enrolled: %s" % names)
+    if not set(expected) <= names:
+        raise ValueError("nodes have not enrolled: want %s, have %s" % (expected, names))
 
 
 def auth_key(tag):
@@ -81,10 +81,14 @@ def main():
         ["docker", "compose", "--project-name", PROJECT, "--file", str(COMPOSE_FILE), "build"],
         check=True, env=environment,
     )
-    compose("up", "--detach", "--no-build")
+    # Headscale allocates addresses in enrollment order and its fixture config
+    # names 100.64.0.1 as the tailnet resolver, so DNS must enroll first.
+    compose("up", "--detach", "--no-build", "headscale", "upstream", "dns")
     wait_for("Headscale user", user_id)
     apply_policy()
-    wait_for("DNS and gateway enrollment", base_nodes_ready)
+    wait_for("DNS enrollment", lambda: nodes_ready("e2e-dns"))
+    compose("up", "--detach", "--no-build", "gateway")
+    wait_for("gateway enrollment", lambda: nodes_ready("e2e-gateway"))
 
     # An authorized query creates the allocation before the denied lookup,
     # proving that authorization is evaluated at query time rather than merely
