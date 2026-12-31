@@ -1,4 +1,5 @@
 import http.server
+import ipaddress
 import socket
 import ssl
 import struct
@@ -9,11 +10,24 @@ IP = "172.30.0.10"
 RECORDS = {"protected.example.test.": IP, "ordinary.example.test.": IP}
 
 
-def dns():
+def strip_proxy_header(packet):
+    """Return the query only if PROXY v2 names a Tailnet client over UDP/IPv4."""
+    if packet[:14] != b"\r\n\r\n\x00\r\nQUIT\n\x21\x12":
+        return None
+    if ipaddress.ip_address(packet[16:20]) not in ipaddress.ip_network("100.64.0.0/10"):
+        return None
+    return packet[16 + struct.unpack("!H", packet[14:16])[0]:]
+
+
+def dns(port, proxied):
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.bind((IP, 5353))
+    sock.bind((IP, port))
     while True:
         query, peer = sock.recvfrom(4096)
+        if proxied:
+            query = strip_proxy_header(query)
+            if query is None:
+                continue
         pos, labels = 12, []
         while query[pos]:
             size = query[pos]
@@ -42,7 +56,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
-threading.Thread(target=dns, daemon=True).start()
+threading.Thread(target=dns, args=(5353, False), daemon=True).start()
+threading.Thread(target=dns, args=(5354, True), daemon=True).start()
 server = http.server.ThreadingHTTPServer((IP, 80), Handler)
 tls = http.server.ThreadingHTTPServer((IP, 443), Handler)
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
