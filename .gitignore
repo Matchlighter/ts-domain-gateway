@@ -10,3 +10,5 @@
 /livetest
 
 __pycache__/
+
+.beads.gate.lock
