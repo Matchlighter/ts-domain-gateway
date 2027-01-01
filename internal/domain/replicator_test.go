@@ -44,6 +44,10 @@ func readyCluster(t *testing.T, slices ...Slice) *syncCluster {
 func TestOneNewNameQueriedOnBothNodesGetsOneAddress(t *testing.T) {
 	c := readyCluster(t, Slice{Index: 0, Count: 4}, Slice{Index: 1, Count: 4})
 	r0, r1 := c.replicator(0), c.replicator(1)
+	// The non-preferred node returns as soon as the push lands. A long
+	// PreferredWait keeps a slow CI runner from turning a late push into a
+	// second address, which the design allows but this test checks against.
+	r0.PreferredWait, r1.PreferredWait = 2*time.Second, 2*time.Second
 	for i := 0; i < 20; i++ {
 		name := fmt.Sprintf("host%d.example.com", i)
 		var wg sync.WaitGroup
