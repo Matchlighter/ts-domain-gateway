@@ -114,6 +114,10 @@ type sliceRecord struct {
 	// persisted is the lastSeen value last written to disk.
 	persisted time.Time
 	prefixes  []netip.Prefix
+	// replicated is set once a peer is known to hold this mapping: it came
+	// from a peer, a peer acknowledged our push, or a pull showed it there.
+	// It is memory only; after a restart the next pull sets it again.
+	replicated bool
 }
 
 // SliceStore is a DNS node's own allocation state: a local SQLite file, fully
@@ -142,6 +146,8 @@ type SliceStore struct {
 	// conflict, when set, is why allocation is stopped: a peer with the same
 	// slice index or a different slice count.
 	conflict string
+	// waiters are woken when a mapping for their name arrives from a peer.
+	waiters map[string][]chan struct{}
 }
 
 // ErrNotSynced is returned by Allocate while a node with an empty database
@@ -684,4 +690,102 @@ func (s *SliceStore) SliceUsage(prefix netip.Prefix, now time.Time, lease time.D
 		}
 	}
 	return used, usable, nil
+}
+
+// KeyState returns the lowest live address for a name and whether a peer is
+// known to hold it.
+func (s *SliceStore) KeyState(gateway, domain string, now time.Time, lease time.Duration) (netip.Addr, bool, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ip, ok := s.liveKeyLocked(gateway, domain, now, lease)
+	if !ok {
+		return netip.Addr{}, false, false
+	}
+	return ip, true, s.byIP[ip].replicated
+}
+
+// WaitForKey waits up to timeout for a peer's mapping of a name to arrive
+// and returns it.
+func (s *SliceStore) WaitForKey(ctx context.Context, gateway, domain string, timeout time.Duration, now func() time.Time, lease time.Duration) (netip.Addr, bool) {
+	key := sliceKey(gateway, domain)
+	s.mu.Lock()
+	if ip, ok := s.liveKeyLocked(gateway, domain, now(), lease); ok {
+		s.mu.Unlock()
+		return ip, true
+	}
+	if s.waiters == nil {
+		s.waiters = map[string][]chan struct{}{}
+	}
+	wake := make(chan struct{})
+	s.waiters[key] = append(s.waiters[key], wake)
+	s.mu.Unlock()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-wake:
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	waiting := s.waiters[key]
+	for i, candidate := range waiting {
+		if candidate == wake {
+			s.waiters[key] = append(waiting[:i], waiting[i+1:]...)
+			break
+		}
+	}
+	if len(s.waiters[key]) == 0 {
+		delete(s.waiters, key)
+	}
+	return s.liveKeyLocked(gateway, domain, now(), lease)
+}
+
+func (s *SliceStore) wakeLocked(key string) {
+	for _, wake := range s.waiters[key] {
+		close(wake)
+	}
+	delete(s.waiters, key)
+}
+
+// MarkReplicated records that a peer holds these mappings.
+func (s *SliceStore) MarkReplicated(records []SyncRecord) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, record := range records {
+		ip, err := netip.ParseAddr(record.IP)
+		if err != nil {
+			continue
+		}
+		if existing, ok := s.byIP[ip]; ok && existing.gateway == record.Range && existing.domain == record.Name {
+			existing.replicated = true
+		}
+	}
+}
+
+// Record returns one live mapping in sync form.
+func (s *SliceStore) Record(ip netip.Addr, now time.Time, lease time.Duration) (SyncRecord, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	record, ok := s.byIP[ip]
+	if !ok || !live(record, now, lease) {
+		return SyncRecord{}, false
+	}
+	return SyncRecord{Range: record.gateway, Name: record.domain, IP: ip.String(), AllocatedAt: unixMilli(record.allocatedAt), LastSeen: unixMilli(record.lastSeen)}, true
+}
+
+// Missing returns this node's live mappings that a peer's dump lacks or holds
+// with a different name, so they can be pushed back to that peer.
+func (s *SliceStore) Missing(peer SyncDump, now time.Time, lease time.Duration) []SyncRecord {
+	has := make(map[string]string, len(peer.Records))
+	for _, record := range peer.Records {
+		has[record.IP] = sliceKey(record.Range, record.Name)
+	}
+	var missing []SyncRecord
+	for _, record := range s.Dump(now, lease).Records {
+		if has[record.IP] != sliceKey(record.Range, record.Name) {
+			missing = append(missing, record)
+		}
+	}
+	return missing
 }

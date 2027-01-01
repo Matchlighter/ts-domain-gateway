@@ -262,28 +262,42 @@ func (s *Service) lifecycle() AllocationLifecycle {
 	return AllocationLifecycle{Allocator: s.Allocations, Store: s.AllocationStore, StatePath: s.StatePath, Lease: s.Lease, Now: s.Now}
 }
 
-// DNSAnswer distinguishes an ordinary passthrough name from an authorized
-// protected name whose route topology is unavailable.
-func (s *Service) DNSAnswer(ctx context.Context, source netip.Addr, name string) (netip.Addr, DNSOutcome) {
+// protectedRanges returns the synthetic ranges for a name this source is
+// granted, or false for a name that should pass through.
+func (s *Service) protectedRanges(ctx context.Context, source netip.Addr, name string) (string, []netip.Prefix, bool) {
 	if checker, ok := s.Identity.(GatewaySource); ok {
 		if gateway, err := checker.IsGateway(ctx, source, s.Gateways); err != nil || gateway {
-			s.Passthrough.Add(1)
-			return netip.Addr{}, DNSPassthrough
+			return "", nil, false
 		}
 	}
 	name, ok := NormalName(name)
 	if !ok {
-		s.Passthrough.Add(1)
-		return netip.Addr{}, DNSPassthrough
+		return "", nil, false
 	}
 	caps, err := s.Identity.Capabilities(ctx, source, netip.Addr{})
 	if err != nil {
-		s.Passthrough.Add(1)
-		return netip.Addr{}, DNSPassthrough
+		return "", nil, false
 	}
-	grants := Parse(caps)
-	ranges, authorized := RangesForName(grants, name)
+	ranges, authorized := RangesForName(Parse(caps), name)
 	if !authorized {
+		return "", nil, false
+	}
+	return name, ranges, true
+}
+
+// IsProtected reports whether a name would get a synthetic answer for this
+// source, without allocating. Other record types for such a name (AAAA and
+// the rest) are answered with no data.
+func (s *Service) IsProtected(ctx context.Context, source netip.Addr, name string) bool {
+	_, _, ok := s.protectedRanges(ctx, source, name)
+	return ok
+}
+
+// DNSAnswer distinguishes an ordinary passthrough name from an authorized
+// protected name whose route topology is unavailable.
+func (s *Service) DNSAnswer(ctx context.Context, source netip.Addr, name string) (netip.Addr, DNSOutcome) {
+	name, ranges, ok := s.protectedRanges(ctx, source, name)
+	if !ok {
 		s.Passthrough.Add(1)
 		return netip.Addr{}, DNSPassthrough
 	}
