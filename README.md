@@ -111,11 +111,15 @@ They guys at Tailscale are _smart_ - they made a policy engine that is extensibl
   // Unix LocalAPI socket used only with -mode tailscaled.
   // "tailscaled_socket": "/var/run/tailscale/tailscaled.sock",
 
-  // DNS allocation storage. SQLite and PostgreSQL use the same schema;
-  // it is created automatically. SQLite is one authority only; DNS HA needs
-  // a PostgreSQL URL shared by every DNS replica.
+  // DNS allocation storage, created automatically. SQLite (or no database,
+  // for memory only) is this DNS node's own state; see "Slices". A
+  // PostgreSQL URL is instead shared by every DNS replica.
   // "database": "postgres://domain_gateway:secret@db.example:5432/domain_gateway?sslmode=require",
   "database": "sqlite://./dgw.db",
+
+  // DNS role only. This node's share of every synthetic range; see "Slices".
+  // Omit for a single DNS node.
+  // "slice": { "index": 0, "count": 4 },
 
   // Fallback resolver for both roles: host[:port] (port defaults to 53), or
   // "system" for the host's non-Tailscale resolver. Precedence is
@@ -205,11 +209,59 @@ a synthetic IP stands for.
 Domain-Gateway is composed of two services: DNS and Gateway/Egress.
 
 ### DNS
-DNS (obviously) handles DNS queries and handles mapping of domains to "Synthetic IPs" and vice-versa. DNS is stateful, requiring a SQLite or Postgres DB. It should be capable of HA if a Postgres DB is provided.
+DNS (obviously) handles DNS queries and handles mapping of domains to "Synthetic IPs" and vice-versa. DNS is stateful: each node keeps its own SQLite file (or memory), or replicas share a Postgres DB.
 
 ```shell
 domain-gateway dns -config ./dns.json
 ```
+
+#### Slices
+Each DNS node issues addresses only from its own slice of every synthetic
+range, so two nodes never issue the same address:
+
+```jsonc
+"slice": { "index": 0, "count": 4 }
+```
+
+- `count` is a power of two, the most DNS nodes you ever expect, rounded up. It
+  must be the same on every DNS node. Each range is cut into `count` equal
+  sub-prefixes: a `/17` with `count: 4` gives four `/19`s, about 8k names each.
+  Ranges too small to cut are refused and logged.
+- `index` is unique per DNS node across the whole tailnet, from 0 to `count - 1`.
+  The slice of a range starts at `range start + index x (range size / count)`.
+- One `slice` setting covers every gateway. DNS learns ranges from the grants, so
+  adding a gateway needs no DNS change. A grant with several prefixes has each
+  one cut the same way.
+- Gateway ranges must be identical or fully separate, never nested. DNS refuses
+  to allocate from a range that overlaps a range in use of a different size,
+  and logs it. Known names keep resolving.
+- Within its slice a node starts at a hash of the name and probes forward to a
+  free address, so recently freed addresses are not handed out first.
+- A node answers A and PTR for every mapping it knows, in any slice.
+- DNS warns when a slice is 80% full. If one fills: shorten
+  `allocation_lease`, lower `count` or enlarge the range.
+- Changing `count`: stop all DNS nodes, change it everywhere, restart. Existing
+  mappings stay valid.
+
+With `count: 4`, `198.18.0.0/15` gives four gateways a `/17` each:
+
+| Gateway | index 0 | index 1 | index 2 | index 3 |
+| --- | --- | --- | --- | --- |
+| `198.18.0.0/17` | `198.18.0.0/19` | `198.18.32.0/19` | `198.18.64.0/19` | `198.18.96.0/19` |
+| `198.18.128.0/17` | `198.18.128.0/19` | `198.18.160.0/19` | `198.18.192.0/19` | `198.18.224.0/19` |
+| `198.19.0.0/17` | `198.19.0.0/19` | `198.19.32.0/19` | `198.19.64.0/19` | `198.19.96.0/19` |
+| `198.19.128.0/17` | `198.19.128.0/19` | `198.19.160.0/19` | `198.19.192.0/19` | `198.19.224.0/19` |
+
+`198.18.0.0/15` is reserved for benchmarking, so LANs rarely use it. Some proxy
+tools use it for their own fake IPs, which would clash on a client running one.
+
+> **Not yet HA.** DNS nodes do not share mappings with each other yet. Until
+> peer sync lands, a node can only answer PTR for addresses it issued itself,
+> so do not run several SQLite DNS nodes in production.
+
+Existing SQLite databases are migrated on first start: live rows move to the
+new address-keyed table and the old table is kept as
+`domain_gateway_allocations_v1`.
 
 #### Client identity
 Passthrough queries normally reach the upstream from this host's address. Use a
@@ -289,8 +341,8 @@ synthetic address, PTR, TCP/HTTP, TLS/HTTPS, gateway-origin DNS passthrough,
 and automatic discovery of the gateway synthetic range. UDP remains an
 explicit expected-red probe because the gateway currently proxies TCP only.
 
-The database is DNS-only storage. The allocation table has unique
-gateway/domain and synthetic-IP keys. PostgreSQL is a shared allocation
+The database is DNS-only storage. PostgreSQL is a shared allocation
 registry: multiple DNS replicas can use it concurrently, converge on one
-mapping, and answer PTR records allocated by another replica. SQLite is
-limited to a single DNS authority and is not an HA deployment.
+mapping, and answer PTR records allocated by another replica. SQLite is one
+DNS node's own state, keyed by synthetic IP and loaded into memory; see
+"Slices".

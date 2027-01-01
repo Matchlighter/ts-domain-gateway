@@ -1,0 +1,599 @@
+package domain
+
+import (
+	"context"
+	"database/sql"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"hash/fnv"
+	"log"
+	"math/bits"
+	"net/netip"
+	"net/url"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Slice is a DNS node's fixed share of every synthetic range. Count is a
+// power of two, so each range is cut into Count equal sub-prefixes and this
+// node allocates only in sub-prefix Index. Index must be unique per DNS node
+// across the tailnet; Count must be the same on every DNS node.
+type Slice struct {
+	Index int `json:"index"`
+	Count int `json:"count"`
+}
+
+// Validate reports whether s is usable. The zero value means one node owning
+// whole ranges.
+func (s Slice) Validate() error {
+	if s.Count == 0 && s.Index == 0 {
+		return nil
+	}
+	if s.Count < 1 || s.Count&(s.Count-1) != 0 {
+		return fmt.Errorf("slice.count %d must be a power of two", s.Count)
+	}
+	if s.Index < 0 || s.Index >= s.Count {
+		return fmt.Errorf("slice.index %d must be from 0 to %d", s.Index, s.Count-1)
+	}
+	return nil
+}
+
+func (s Slice) count() int {
+	if s.Count == 0 {
+		return 1
+	}
+	return s.Count
+}
+
+// minSliceAddresses is the smallest slice accepted; anything smaller is a
+// range too small to cut.
+const minSliceAddresses = 4
+
+// Cut returns this slice's sub-prefix of prefix:
+// slice start = range start + index x (range size / count).
+func (s Slice) Cut(prefix netip.Prefix) (netip.Prefix, error) {
+	prefix = prefix.Masked()
+	shift := bits.TrailingZeros(uint(s.count()))
+	sliceBits := prefix.Bits() + shift
+	hostBits := prefix.Addr().BitLen() - sliceBits
+	if hostBits < bits.Len(minSliceAddresses-1) {
+		return netip.Prefix{}, fmt.Errorf("range %s is too small to cut into %d slices", prefix, s.count())
+	}
+	if hostBits > 32 {
+		return netip.Prefix{}, fmt.Errorf("range %s is too large to slice", prefix)
+	}
+	start, ok := addOffset(prefix.Addr(), uint64(s.Index)<<hostBits)
+	if !ok {
+		return netip.Prefix{}, fmt.Errorf("range %s cannot hold slice %d", prefix, s.Index)
+	}
+	return netip.PrefixFrom(start, sliceBits), nil
+}
+
+// addOffset returns addr + offset, or false on overflow.
+func addOffset(addr netip.Addr, offset uint64) (netip.Addr, bool) {
+	if addr.Is4() {
+		b := addr.As4()
+		sum := uint64(binary.BigEndian.Uint32(b[:])) + offset
+		if sum > 0xffffffff {
+			return netip.Addr{}, false
+		}
+		binary.BigEndian.PutUint32(b[:], uint32(sum))
+		return netip.AddrFrom4(b), true
+	}
+	b := addr.As16()
+	lo := binary.BigEndian.Uint64(b[8:])
+	hi := binary.BigEndian.Uint64(b[:8])
+	lo, carry := bits.Add64(lo, offset, 0)
+	hi, carry = bits.Add64(hi, 0, carry)
+	if carry != 0 {
+		return netip.Addr{}, false
+	}
+	binary.BigEndian.PutUint64(b[:8], hi)
+	binary.BigEndian.PutUint64(b[8:], lo)
+	return netip.AddrFrom16(b), true
+}
+
+// nameHash picks where a name starts probing inside a slice. Starting at a
+// hash rather than the bottom avoids handing out recently freed addresses
+// first.
+func nameHash(name string) uint64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(strings.ToLower(name)))
+	return h.Sum64()
+}
+
+// sliceRecord is one synthetic mapping. Expiry is lastSeen + lease.
+type sliceRecord struct {
+	gateway     string
+	domain      string
+	allocatedAt time.Time
+	lastSeen    time.Time
+	// persisted is the lastSeen value last written to disk.
+	persisted time.Time
+	prefixes  []netip.Prefix
+}
+
+// SliceStore is a DNS node's own allocation state: a local SQLite file, fully
+// loaded into an in-memory index, with allocation confined to this node's
+// slice. Rows are keyed by IP so that, once peers replicate, one name may
+// hold several addresses. A nil database keeps state in memory only.
+type SliceStore struct {
+	db    *sql.DB
+	slice Slice
+	logf  func(string, ...any)
+
+	mu    sync.Mutex
+	byIP  map[netip.Addr]*sliceRecord
+	byKey map[string][]netip.Addr
+	// ranges holds every range in recent use, with when it was last used,
+	// to detect nested ranges. A range unused for a whole lease is dropped.
+	ranges  map[netip.Prefix]time.Time
+	refused map[string]time.Time
+	warned  map[netip.Prefix]time.Time
+}
+
+// SliceStoreOptions configures OpenSliceStore.
+type SliceStoreOptions struct {
+	Slice Slice
+	// Lease is used only to migrate rows from the previous schema.
+	Lease time.Duration
+	Logf  func(string, ...any)
+	Now   func() time.Time
+}
+
+const sliceSchema = `CREATE TABLE IF NOT EXISTS dgw_mappings (
+	ip TEXT NOT NULL PRIMARY KEY,
+	gateway TEXT NOT NULL,
+	domain TEXT NOT NULL,
+	allocated_at BIGINT NOT NULL,
+	last_seen BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS dgw_mappings_gateway_domain ON dgw_mappings (gateway, domain)`
+
+// OpenSliceStore opens sqlite://path, or memory-only state for an empty URL.
+// Live rows from the previous (gateway, domain)-keyed table are migrated once;
+// the old table is renamed, not dropped.
+func OpenSliceStore(ctx context.Context, databaseURL string, options SliceStoreOptions) (*SliceStore, error) {
+	if err := options.Slice.Validate(); err != nil {
+		return nil, err
+	}
+	store := &SliceStore{
+		slice:   options.Slice,
+		logf:    options.Logf,
+		byIP:    map[netip.Addr]*sliceRecord{},
+		byKey:   map[string][]netip.Addr{},
+		ranges:  map[netip.Prefix]time.Time{},
+		refused: map[string]time.Time{},
+		warned:  map[netip.Prefix]time.Time{},
+	}
+	if store.logf == nil {
+		store.logf = log.Printf
+	}
+	if databaseURL == "" {
+		return store, nil
+	}
+	u, err := url.Parse(databaseURL)
+	if err != nil {
+		return nil, err
+	}
+	if u.Scheme != "sqlite" {
+		return nil, fmt.Errorf("slice allocation needs a sqlite:// database, not %q", u.Scheme)
+	}
+	path, err := sqlitePath(u)
+	if err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, err
+	}
+	// One connection serializes writers and keeps PRAGMAs in effect.
+	db.SetMaxOpenConns(1)
+	store.db = db
+	now := time.Now()
+	if options.Now != nil {
+		now = options.Now()
+	}
+	lease := options.Lease
+	if lease <= 0 {
+		lease = time.Hour
+	}
+	if err := store.open(ctx, now, lease); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return store, nil
+}
+
+func (s *SliceStore) open(ctx context.Context, now time.Time, lease time.Duration) error {
+	for _, statement := range []string{`PRAGMA busy_timeout = 5000`, `PRAGMA journal_mode = WAL`} {
+		if _, err := s.db.ExecContext(ctx, statement); err != nil {
+			return err
+		}
+	}
+	for _, statement := range strings.Split(sliceSchema, ";\n") {
+		if _, err := s.db.ExecContext(ctx, statement); err != nil {
+			return err
+		}
+	}
+	if err := s.migrate(ctx, now, lease); err != nil {
+		return fmt.Errorf("migrating allocations: %w", err)
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT ip, gateway, domain, allocated_at, last_seen FROM dgw_mappings`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw, gateway, domain string
+		var allocatedAt, lastSeen int64
+		if err := rows.Scan(&raw, &gateway, &domain, &allocatedAt, &lastSeen); err != nil {
+			return err
+		}
+		ip, err := netip.ParseAddr(raw)
+		if err != nil {
+			return fmt.Errorf("invalid stored address %q: %w", raw, err)
+		}
+		seen := time.Unix(0, lastSeen)
+		s.insertLocked(ip, &sliceRecord{gateway: gateway, domain: domain, allocatedAt: time.Unix(0, allocatedAt), lastSeen: seen, persisted: seen})
+	}
+	return rows.Err()
+}
+
+// migrate copies live rows from domain_gateway_allocations, then renames it
+// so the copy runs once.
+func (s *SliceStore) migrate(ctx context.Context, now time.Time, lease time.Duration) error {
+	var name string
+	err := s.db.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'domain_gateway_allocations'`).Scan(&name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	hasExpiry := true
+	if _, err := tx.ExecContext(ctx, `SELECT expires_at FROM domain_gateway_allocations LIMIT 0`); err != nil {
+		hasExpiry = false
+	}
+	query := `SELECT gateway, domain, ip, NULL FROM domain_gateway_allocations`
+	if hasExpiry {
+		query = `SELECT gateway, domain, ip, expires_at FROM domain_gateway_allocations`
+	}
+	rows, err := tx.QueryContext(ctx, query)
+	if err != nil {
+		return err
+	}
+	type oldRow struct {
+		gateway, domain, ip string
+		expires             sql.NullInt64
+	}
+	var old []oldRow
+	for rows.Next() {
+		var row oldRow
+		if err := rows.Scan(&row.gateway, &row.domain, &row.ip, &row.expires); err != nil {
+			rows.Close()
+			return err
+		}
+		old = append(old, row)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	migrated := 0
+	for _, row := range old {
+		// Without an expiry the old store gave the row a fresh default lease.
+		lastSeen := now
+		if row.expires.Valid {
+			expires := time.Unix(0, row.expires.Int64)
+			if !expires.After(now) {
+				continue
+			}
+			if candidate := expires.Add(-lease); candidate.Before(now) {
+				lastSeen = candidate
+			}
+		}
+		if _, err := netip.ParseAddr(row.ip); err != nil {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO dgw_mappings (ip, gateway, domain, allocated_at, last_seen) VALUES (?, ?, ?, ?, ?)`, row.ip, row.gateway, row.domain, now.UnixNano(), lastSeen.UnixNano()); err != nil {
+			return err
+		}
+		migrated++
+	}
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE domain_gateway_allocations RENAME TO domain_gateway_allocations_v1`); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.logf("domain-gateway: migrated %d live allocations to the address-keyed table (old table kept as domain_gateway_allocations_v1)", migrated)
+	return nil
+}
+
+// Close closes the database, if any.
+func (s *SliceStore) Close() error {
+	if s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+func sliceKey(gateway, domain string) string { return gateway + "\x00" + domain }
+
+func (s *SliceStore) insertLocked(ip netip.Addr, record *sliceRecord) {
+	if old, ok := s.byIP[ip]; ok {
+		s.removeKeyLocked(sliceKey(old.gateway, old.domain), ip)
+	}
+	s.byIP[ip] = record
+	key := sliceKey(record.gateway, record.domain)
+	ips := append(s.byKey[key], ip)
+	sort.Slice(ips, func(i, j int) bool { return ips[i].Less(ips[j]) })
+	s.byKey[key] = ips
+	record.prefixes = gatewayPrefixes(record.gateway)
+	s.noteRangesLocked(record.prefixes, record.lastSeen)
+}
+
+func (s *SliceStore) noteRangesLocked(prefixes []netip.Prefix, at time.Time) {
+	for _, prefix := range prefixes {
+		if at.After(s.ranges[prefix]) {
+			s.ranges[prefix] = at
+		}
+	}
+}
+
+func (s *SliceStore) removeKeyLocked(key string, ip netip.Addr) {
+	ips := s.byKey[key]
+	for i, candidate := range ips {
+		if candidate == ip {
+			ips = append(ips[:i], ips[i+1:]...)
+			break
+		}
+	}
+	if len(ips) == 0 {
+		delete(s.byKey, key)
+	} else {
+		s.byKey[key] = ips
+	}
+}
+
+// gatewayPrefixes parses a gateway key, which is the grant's comma-joined
+// range list.
+func gatewayPrefixes(gateway string) []netip.Prefix {
+	var out []netip.Prefix
+	for _, part := range strings.Split(gateway, ",") {
+		if prefix, err := netip.ParsePrefix(part); err == nil {
+			out = append(out, prefix.Masked())
+		}
+	}
+	return out
+}
+
+func live(record *sliceRecord, now time.Time, lease time.Duration) bool {
+	return now.Before(record.lastSeen.Add(lease))
+}
+
+// liveKeyLocked returns the lowest live address for a name. Several can
+// exist once peers replicate; answering with the lowest lets nodes converge.
+func (s *SliceStore) liveKeyLocked(gateway, domain string, now time.Time, lease time.Duration) (netip.Addr, bool) {
+	for _, ip := range s.byKey[sliceKey(gateway, domain)] {
+		if live(s.byIP[ip], now, lease) {
+			return ip, true
+		}
+	}
+	return netip.Addr{}, false
+}
+
+// touch records a query for a known mapping. The write to disk is debounced
+// and best-effort: a failure is retried on a later query and never fails the
+// answer.
+func (s *SliceStore) touch(ctx context.Context, ip netip.Addr, now time.Time) {
+	s.mu.Lock()
+	record, ok := s.byIP[ip]
+	if !ok {
+		s.mu.Unlock()
+		return
+	}
+	if now.After(record.lastSeen) {
+		record.lastSeen = now
+		s.noteRangesLocked(record.prefixes, now)
+	}
+	due := s.db != nil && record.lastSeen.Sub(record.persisted) >= renewalDebounce
+	seen := record.lastSeen
+	s.mu.Unlock()
+	if !due {
+		return
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE dgw_mappings SET last_seen = ? WHERE ip = ? AND last_seen < ?`, seen.UnixNano(), ip.String(), seen.UnixNano()); err != nil {
+		s.logf("domain-gateway: recording last use of %s failed: %v", ip, err)
+		return
+	}
+	s.mu.Lock()
+	if record.persisted.Before(seen) {
+		record.persisted = seen
+	}
+	s.mu.Unlock()
+}
+
+// LookupKey returns a live mapping for a name without needing its range to be
+// currently granted.
+func (s *SliceStore) LookupKey(ctx context.Context, _ *Allocator, gateway, domain string, now time.Time, lease time.Duration) (netip.Addr, bool, error) {
+	s.mu.Lock()
+	ip, ok := s.liveKeyLocked(gateway, domain, now, lease)
+	s.mu.Unlock()
+	if ok {
+		s.touch(ctx, ip, now)
+	}
+	return ip, ok, nil
+}
+
+// Lookup answers PTR for any live mapping this node knows, in any slice.
+func (s *SliceStore) Lookup(ctx context.Context, _ *Allocator, ip netip.Addr, now time.Time, lease time.Duration) (Mapping, bool, error) {
+	s.mu.Lock()
+	record, ok := s.byIP[ip]
+	var mapping Mapping
+	if ok && live(record, now, lease) {
+		mapping = Mapping{Gateway: record.gateway, Domain: record.domain}
+	} else {
+		ok = false
+	}
+	s.mu.Unlock()
+	if ok {
+		s.touch(ctx, ip, now)
+	}
+	return mapping, ok, nil
+}
+
+// Load and Save exist for the AllocationStore interface. The store loads
+// itself when opened and writes each mapping as it is made.
+func (s *SliceStore) Load(context.Context, *Allocator) error { return nil }
+func (s *SliceStore) Save(context.Context, *Allocator) error { return nil }
+
+// Allocate returns the name's live mapping, or makes one in this node's slice
+// of the first range with room. A new mapping is written to disk before it is
+// returned; if that fails, so does the allocation.
+func (s *SliceStore) Allocate(ctx context.Context, _ *Allocator, gateway string, prefixes []netip.Prefix, domain string, now time.Time, lease time.Duration) (netip.Addr, error) {
+	s.mu.Lock()
+	if ip, ok := s.liveKeyLocked(gateway, domain, now, lease); ok {
+		s.mu.Unlock()
+		s.touch(ctx, ip, now)
+		return ip, nil
+	}
+	defer s.mu.Unlock()
+	if err := s.checkRangesLocked(gateway, prefixes, now, lease); err != nil {
+		return netip.Addr{}, err
+	}
+	var errs []error
+	for _, prefix := range prefixes {
+		slice, err := s.slice.Cut(prefix)
+		if err != nil {
+			errs = append(errs, err)
+			s.refuseLocked(prefix.String(), now, "domain-gateway: not allocating from %s: %v", prefix, err)
+			continue
+		}
+		ip, ok := s.probeLocked(prefix.Masked(), slice, domain, now, lease)
+		if !ok {
+			errs = append(errs, fmt.Errorf("slice %s of %s is full", slice, prefix))
+			continue
+		}
+		record := &sliceRecord{gateway: gateway, domain: domain, allocatedAt: now, lastSeen: now, persisted: now}
+		if s.db != nil {
+			if _, err := s.db.ExecContext(ctx, `INSERT INTO dgw_mappings (ip, gateway, domain, allocated_at, last_seen) VALUES (?, ?, ?, ?, ?)
+				ON CONFLICT (ip) DO UPDATE SET gateway = excluded.gateway, domain = excluded.domain, allocated_at = excluded.allocated_at, last_seen = excluded.last_seen`,
+				ip.String(), gateway, domain, now.UnixNano(), now.UnixNano()); err != nil {
+				return netip.Addr{}, err
+			}
+		}
+		s.insertLocked(ip, record)
+		s.noteUsageLocked(prefix.Masked(), slice, now, lease)
+		return ip, nil
+	}
+	return netip.Addr{}, fmt.Errorf("synthetic ranges exhausted: %w", errors.Join(errs...))
+}
+
+// checkRangesLocked refuses ranges that overlap a known range of a different
+// size. Their slices would line up differently, so two DNS nodes could issue
+// the same address.
+func (s *SliceStore) checkRangesLocked(gateway string, prefixes []netip.Prefix, now time.Time, lease time.Duration) error {
+	for known, used := range s.ranges {
+		if now.Sub(used) >= lease {
+			delete(s.ranges, known)
+		}
+	}
+	for _, prefix := range prefixes {
+		prefix = prefix.Masked()
+		for known := range s.ranges {
+			if known != prefix && known.Overlaps(prefix) {
+				err := fmt.Errorf("range %s overlaps %s with a different size; gateway ranges must be identical or separate", prefix, known)
+				s.refuseLocked(gateway, now, "domain-gateway: ERROR: not allocating for %s: %v", gateway, err)
+				return err
+			}
+		}
+	}
+	for _, prefix := range prefixes {
+		s.ranges[prefix.Masked()] = now
+	}
+	return nil
+}
+
+// refuseLocked logs a refusal at most once an hour per subject.
+func (s *SliceStore) refuseLocked(subject string, now time.Time, format string, args ...any) {
+	if last, ok := s.refused[subject]; ok && now.Sub(last) < time.Hour {
+		return
+	}
+	s.refused[subject] = now
+	s.logf(format, args...)
+}
+
+// probeLocked starts at hash(name) within the slice and walks forward to a
+// free address. An expired mapping's address counts as free. The range's own
+// network address is never issued.
+func (s *SliceStore) probeLocked(rangePrefix, slice netip.Prefix, domain string, now time.Time, lease time.Duration) (netip.Addr, bool) {
+	size := uint64(1) << (slice.Addr().BitLen() - slice.Bits())
+	start := nameHash(domain) % size
+	for i := uint64(0); i < size; i++ {
+		ip, ok := addOffset(slice.Addr(), (start+i)%size)
+		if !ok || ip == rangePrefix.Addr() {
+			continue
+		}
+		if record, taken := s.byIP[ip]; taken && live(record, now, lease) {
+			continue
+		}
+		return ip, true
+	}
+	return netip.Addr{}, false
+}
+
+// noteUsageLocked warns when a slice reaches 80%, at most once an hour.
+func (s *SliceStore) noteUsageLocked(rangePrefix, slice netip.Prefix, now time.Time, lease time.Duration) {
+	size := uint64(1) << (slice.Addr().BitLen() - slice.Bits())
+	usable := size
+	if slice.Contains(rangePrefix.Addr()) {
+		usable--
+	}
+	var used uint64
+	for i := uint64(0); i < size; i++ {
+		ip, _ := addOffset(slice.Addr(), i)
+		if record, ok := s.byIP[ip]; ok && live(record, now, lease) {
+			used++
+		}
+	}
+	if used*100 < usable*80 {
+		return
+	}
+	if last, ok := s.warned[slice]; ok && now.Sub(last) < time.Hour {
+		return
+	}
+	s.warned[slice] = now
+	s.logf("domain-gateway: WARNING: slice %s of %s is %d%% full (%d of %d); shorten the lease, lower slice.count or enlarge the range", slice, rangePrefix, used*100/usable, used, usable)
+}
+
+// SliceUsage reports live and usable addresses in this node's slice of prefix.
+func (s *SliceStore) SliceUsage(prefix netip.Prefix, now time.Time, lease time.Duration) (used, usable uint64, err error) {
+	slice, err := s.slice.Cut(prefix)
+	if err != nil {
+		return 0, 0, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	size := uint64(1) << (slice.Addr().BitLen() - slice.Bits())
+	usable = size
+	if slice.Contains(prefix.Masked().Addr()) {
+		usable--
+	}
+	for i := uint64(0); i < size; i++ {
+		ip, _ := addOffset(slice.Addr(), i)
+		if record, ok := s.byIP[ip]; ok && live(record, now, lease) {
+			used++
+		}
+	}
+	return used, usable, nil
+}

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"tailscale.com/ipn/ipnstate"
 )
@@ -338,5 +339,43 @@ func TestProxyUpstreamIsDNSOnly(t *testing.T) {
 	node := domain.NodeConfig{UpstreamDNS: "proxy://192.0.2.10:533", HasUpstreamDNS: true}
 	if _, _, err := egressBackendResolver(config{}, node); err == nil || !strings.Contains(err.Error(), "only valid for the dns role") {
 		t.Fatalf("egress NodeAttr error = %v", err)
+	}
+}
+
+func TestParseCommandValidatesSlice(t *testing.T) {
+	for _, test := range []struct {
+		role, config string
+		ok           bool
+	}{
+		{"dns", `{"slice":{"index":1,"count":4},"database":"sqlite://./dns.db"}`, true},
+		{"dns", `{"slice":{"index":0,"count":1},"database":"postgres://db/dgw"}`, true},
+		{"dns", `{"slice":{"index":1,"count":4},"database":"postgres://db/dgw"}`, false},
+		{"dns", `{"slice":{"index":4,"count":4}}`, false},
+		{"dns", `{"slice":{"index":0,"count":3}}`, false},
+		{"egress", `{"slice":{"index":0,"count":4},"egress":{"ranges":["198.18.0.0/17"]}}`, false},
+	} {
+		path := filepath.Join(t.TempDir(), "config.json")
+		if err := os.WriteFile(path, []byte(test.config), 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := parseCommand([]string{test.role, "-config", path})
+		if (err == nil) != test.ok {
+			t.Fatalf("%s %s: err = %v, want ok = %v", test.role, test.config, err, test.ok)
+		}
+	}
+}
+
+func TestAllocationStoreUsesSlicesForSQLiteAndMemory(t *testing.T) {
+	for _, database := range []string{"", "sqlite://" + filepath.Join(t.TempDir(), "dns.db")} {
+		store, closeStore, err := allocationStore(context.Background(), config{Database: database, Slice: &domain.Slice{Index: 1, Count: 4}}, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prefix := netip.MustParsePrefix("198.18.0.0/17")
+		ip, err := store.Allocate(context.Background(), nil, prefix.String(), []netip.Prefix{prefix}, "app.example.com", time.Now(), time.Hour)
+		closeStore()
+		if err != nil || !netip.MustParsePrefix("198.18.32.0/19").Contains(ip) {
+			t.Fatalf("database %q allocated %s, %v; want slice 1", database, ip, err)
+		}
 	}
 }
