@@ -161,6 +161,15 @@ func (l *LocalAPI) TaggedNodes(ctx context.Context) ([]TaggedNode, error) {
 	return taggedNodes(nodes), nil
 }
 
+// NodeTags returns the tags of the tailnet node using source.
+func (l *LocalAPI) NodeTags(ctx context.Context, source netip.Addr) ([]string, error) {
+	response, err := l.whoIs(ctx, source, netip.Addr{})
+	if err != nil {
+		return nil, err
+	}
+	return response.Node.Tags, nil
+}
+
 // DNSConfig reads the DNS settings the control plane pushed to tailscaled.
 func (l *LocalAPI) DNSConfig(ctx context.Context) (*tailcfg.DNSConfig, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://local-tailscaled/localapi/v0/dns-config", nil)

@@ -133,7 +133,20 @@ type SliceStore struct {
 	ranges  map[netip.Prefix]time.Time
 	refused map[string]time.Time
 	warned  map[netip.Prefix]time.Time
+
+	// initialized is false only for a database that started empty and has
+	// not yet pulled from a peer or been bootstrapped. It cannot know which
+	// of its own addresses are already in use, so it must not allocate.
+	initialized  bool
+	syncRequired bool
+	// conflict, when set, is why allocation is stopped: a peer with the same
+	// slice index or a different slice count.
+	conflict string
 }
+
+// ErrNotSynced is returned by Allocate while a node with an empty database
+// waits for its first pull from a peer.
+var ErrNotSynced = errors.New("waiting for the first pull from a DNS peer before allocating")
 
 // SliceStoreOptions configures OpenSliceStore.
 type SliceStoreOptions struct {
@@ -151,7 +164,11 @@ const sliceSchema = `CREATE TABLE IF NOT EXISTS dgw_mappings (
 	allocated_at BIGINT NOT NULL,
 	last_seen BIGINT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS dgw_mappings_gateway_domain ON dgw_mappings (gateway, domain)`
+CREATE INDEX IF NOT EXISTS dgw_mappings_gateway_domain ON dgw_mappings (gateway, domain);
+CREATE TABLE IF NOT EXISTS dgw_meta (
+	key TEXT NOT NULL PRIMARY KEY,
+	value TEXT NOT NULL
+)`
 
 // OpenSliceStore opens sqlite://path, or memory-only state for an empty URL.
 // Live rows from the previous (gateway, domain)-keyed table are migrated once;
@@ -173,6 +190,7 @@ func OpenSliceStore(ctx context.Context, databaseURL string, options SliceStoreO
 		store.logf = log.Printf
 	}
 	if databaseURL == "" {
+		// Memory-only state always starts empty.
 		return store, nil
 	}
 	u, err := url.Parse(databaseURL)
@@ -240,7 +258,71 @@ func (s *SliceStore) open(ctx context.Context, now time.Time, lease time.Duratio
 		seen := time.Unix(0, lastSeen)
 		s.insertLocked(ip, &sliceRecord{gateway: gateway, domain: domain, allocatedAt: time.Unix(0, allocatedAt), lastSeen: seen, persisted: seen})
 	}
-	return rows.Err()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	// A database holding mappings, or marked initialized, is intact.
+	var marker string
+	err = s.db.QueryRowContext(ctx, `SELECT value FROM dgw_meta WHERE key = 'initialized'`).Scan(&marker)
+	switch {
+	case err == nil:
+		s.initialized = true
+	case !errors.Is(err, sql.ErrNoRows):
+		return err
+	}
+	if len(s.byIP) != 0 && !s.initialized {
+		return s.markInitialized(ctx)
+	}
+	return nil
+}
+
+func (s *SliceStore) markInitialized(ctx context.Context) error {
+	s.initialized = true
+	if s.db == nil {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO dgw_meta (key, value) VALUES ('initialized', '1')`)
+	return err
+}
+
+// RequireSync makes an empty database wait for MarkSynced before allocating.
+// It is used whenever peers are configured.
+func (s *SliceStore) RequireSync() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.syncRequired = true
+}
+
+// MarkSynced records that this node completed a pull from a peer, or was
+// bootstrapped as a cluster's first node, so it may allocate.
+func (s *SliceStore) MarkSynced(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.initialized {
+		return nil
+	}
+	return s.markInitialized(ctx)
+}
+
+// Synced reports whether this node may allocate as far as its own state is
+// concerned.
+func (s *SliceStore) Synced() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.initialized || !s.syncRequired
+}
+
+// SetConflict stops allocation with a reason, or resumes it with "". Known
+// mappings are still served.
+func (s *SliceStore) SetConflict(reason string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.conflict = reason
+}
+
+// SliceConfig returns this node's slice.
+func (s *SliceStore) SliceConfig() Slice {
+	return Slice{Index: s.slice.Index, Count: s.slice.count()}
 }
 
 // migrate copies live rows from domain_gateway_allocations, then renames it
@@ -468,6 +550,12 @@ func (s *SliceStore) Allocate(ctx context.Context, _ *Allocator, gateway string,
 		return ip, nil
 	}
 	defer s.mu.Unlock()
+	if s.conflict != "" {
+		return netip.Addr{}, fmt.Errorf("allocation stopped: %s", s.conflict)
+	}
+	if s.syncRequired && !s.initialized {
+		return netip.Addr{}, ErrNotSynced
+	}
 	if err := s.checkRangesLocked(gateway, prefixes, now, lease); err != nil {
 		return netip.Addr{}, err
 	}

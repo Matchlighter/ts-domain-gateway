@@ -379,3 +379,33 @@ func TestAllocationStoreUsesSlicesForSQLiteAndMemory(t *testing.T) {
 		}
 	}
 }
+
+func TestParseCommandValidatesSync(t *testing.T) {
+	slice := `"slice":{"index":1,"count":4}`
+	for _, test := range []struct {
+		role, config string
+		args         []string
+		ok           bool
+	}{
+		{"dns", `{` + slice + `,"sync":{"peer_tag":"tag:dgw-dns"}}`, nil, true},
+		{"dns", `{` + slice + `,"sync":{"peer_tag":"tag:dgw-dns","port":9053,"pull_interval":"30s"}}`, []string{"-bootstrap"}, true},
+		{"dns", `{"sync":{"peer_tag":"tag:dgw-dns"}}`, nil, false},
+		{"dns", `{` + slice + `,"sync":{"peer_tag":"dgw-dns"}}`, nil, false},
+		{"dns", `{` + slice + `,"sync":{"peer_tag":"tag:dgw-dns","pull_interval":"soon"}}`, nil, false},
+		{"dns", `{` + slice + `,"sync":{"peer_tag":"tag:dgw-dns"},"database":"postgres://db/dgw"}`, nil, false},
+		{"dns", `{` + slice + `}`, []string{"-bootstrap"}, false},
+		{"egress", `{"sync":{"peer_tag":"tag:dgw-dns"},"egress":{"ranges":["198.18.0.0/17"]}}`, nil, false},
+	} {
+		path := filepath.Join(t.TempDir(), "config.json")
+		if err := os.WriteFile(path, []byte(test.config), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cmd, err := parseCommand(append([]string{test.role, "-config", path}, test.args...))
+		if (err == nil) != test.ok {
+			t.Fatalf("%s %s %v: err = %v, want ok = %v", test.role, test.config, test.args, err, test.ok)
+		}
+		if err == nil && cmd.Bootstrap != (len(test.args) != 0) {
+			t.Fatalf("bootstrap = %v", cmd.Bootstrap)
+		}
+	}
+}

@@ -93,3 +93,12 @@ func (i TSNetIdentity) TaggedNodes(ctx context.Context) ([]TaggedNode, error) {
 func (i TSNetIdentity) DNSConfig(ctx context.Context) (*tailcfg.DNSConfig, error) {
 	return i.Client.DNSConfig(ctx)
 }
+
+// NodeTags returns the tags of the tailnet node using source.
+func (i TSNetIdentity) NodeTags(ctx context.Context, source netip.Addr) ([]string, error) {
+	response, err := i.Client.WhoIs(ctx, source.String())
+	if err != nil {
+		return nil, err
+	}
+	return response.Node.Tags, nil
+}
