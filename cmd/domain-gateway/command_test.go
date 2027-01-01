@@ -418,3 +418,21 @@ func TestSyncPullIntervalDefaultsTo15Minutes(t *testing.T) {
 		t.Fatalf("configured pull interval = %s", got)
 	}
 }
+
+func TestSelfCheckConfig(t *testing.T) {
+	var unset *selfCheckConfig
+	off := false
+	if !unset.enabled() || (&selfCheckConfig{Enabled: &off}).enabled() {
+		t.Fatal("self-check should be on unless disabled")
+	}
+	if unset.interval() != 10*time.Second || (&selfCheckConfig{Interval: "30s"}).interval() != 30*time.Second {
+		t.Fatal("self-check interval")
+	}
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"egress":{"ranges":["198.18.0.0/17"],"self_check":{"interval":"never"}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parseCommand([]string{"egress", "-config", path}); err == nil {
+		t.Fatal("accepted an invalid self_check.interval")
+	}
+}

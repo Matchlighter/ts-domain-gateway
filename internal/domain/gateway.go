@@ -3,6 +3,7 @@ package domain
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -104,11 +105,34 @@ func (s *Service) ProxyTCP(ctx context.Context, client net.Conn, src, dst netip.
 	if err != nil || len(ips) == 0 {
 		return
 	}
-	backend, err := net.DialTimeout("tcp", net.JoinHostPort(ips[0].String(), fmt.Sprint(dst.Port())), 5*time.Second)
+	backend, err := dialBackend(ctx, ips, dst.Port(), s.BackendDial)
 	if err != nil {
 		return
 	}
 	defer backend.Close()
 	go io.Copy(backend, client)
 	io.Copy(client, backend)
+}
+
+// dialBackend tries each resolved backend address in turn until one
+// connects.
+func dialBackend(ctx context.Context, ips []netip.Addr, port uint16, dial func(context.Context, string, string) (net.Conn, error)) (net.Conn, error) {
+	if dial == nil {
+		dialer := net.Dialer{Timeout: 5 * time.Second}
+		dial = dialer.DialContext
+	}
+	var errs []error
+	for _, ip := range ips {
+		attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
+		conn, err := dial(attempt, "tcp", net.JoinHostPort(ip.String(), fmt.Sprint(port)))
+		cancel()
+		if err == nil {
+			return conn, nil
+		}
+		errs = append(errs, err)
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, errors.Join(errs...)
 }

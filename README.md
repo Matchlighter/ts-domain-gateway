@@ -171,6 +171,10 @@ They guys at Tailscale are _smart_ - they made a policy engine that is extensibl
     // "ptr_resolver": ["192.0.2.53", "192.0.2.54:5353"],
     // "ptr_resolver": ["tag:dgw-dns", "192.0.2.53"],
 
+    // tsnet mode: withdraw the advertised routes while backend DNS fails, so
+    // clients fail over to another egress; see "Egress self-check".
+    // "self_check": { "enabled": true, "name": ".", "interval": "10s" },
+
     // PTR transport in tsnet mode for ip and auto entries: auto uses tailnet
     // when the address is a tailnet node or inside an active peer subnet
     // route; otherwise it uses the host network. Set tailnet or host to force
@@ -226,6 +230,24 @@ a synthetic IP stands for.
   startup, and tailscaled mode uses the host's resolver. This is not recommended
   for several DNS nodes: the startup snapshot goes stale, and it may include
   servers that know nothing about synthetic IPs.
+
+### Egress self-check
+Headscale's subnet-router failover only notices an egress that stops
+responding, not one whose backend DNS is broken. In tsnet mode each egress
+therefore asks its backend resolver (NodeAttr or `upstream_resolver`) for the
+NS records of `self_check.name` (default the root) every `interval`. After 3
+failures in a row (no reply, SERVFAIL or REFUSED) it withdraws its advertised
+routes, and after 6 successes in a row it advertises them again. Set
+`"enabled": false` to turn it off.
+
+The check deliberately ignores the DNS nodes and PTR: if every DNS node were
+down, every egress would fail such a check and withdraw. It does not cover
+resolvers named only in individual grants, and if the backend resolver fails
+for every egress at once, all of them withdraw. tailscaled mode has no
+self-check, since the routes are advertised by tailscaled itself.
+
+When a name resolves to several backend addresses, egress tries each in turn
+until one connects.
 
 ## Running
 

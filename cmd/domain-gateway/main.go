@@ -41,9 +41,28 @@ type config struct {
 // egressConfig is the local startup authority for one egress instance. Its
 // ranges must be advertised by egress and exactly match the policy grant.
 type egressConfig struct {
-	Ranges               []string        `json:"ranges"`
-	PTRResolver          ptrResolverList `json:"ptr_resolver"`
-	PTRResolverInterface string          `json:"ptr_resolver_interface"`
+	Ranges               []string         `json:"ranges"`
+	PTRResolver          ptrResolverList  `json:"ptr_resolver"`
+	PTRResolverInterface string           `json:"ptr_resolver_interface"`
+	SelfCheck            *selfCheckConfig `json:"self_check"`
+}
+
+// selfCheckConfig tunes the tsnet egress self-check, which withdraws the
+// advertised routes while backend DNS fails. It is on unless enabled is false.
+type selfCheckConfig struct {
+	Enabled  *bool  `json:"enabled"`
+	Name     string `json:"name"`
+	Interval string `json:"interval"`
+}
+
+func (c *selfCheckConfig) enabled() bool { return c == nil || c.Enabled == nil || *c.Enabled }
+
+func (c *selfCheckConfig) interval() time.Duration {
+	if c == nil || c.Interval == "" {
+		return 10 * time.Second
+	}
+	interval, _ := time.ParseDuration(c.Interval)
+	return interval
 }
 
 // ptrResolverList is ptr_resolver: one entry or a list of them. Each entry is
@@ -264,6 +283,11 @@ func parseCommand(args []string) (command, error) {
 		}
 		if _, _, err := egressPTRResolver(c); err != nil {
 			return command{}, err
+		}
+		if check := c.Egress.SelfCheck; check != nil && check.Interval != "" {
+			if interval, err := time.ParseDuration(check.Interval); err != nil || interval <= 0 {
+				return command{}, fmt.Errorf("invalid egress.self_check.interval %q", check.Interval)
+			}
 		}
 		if _, err := configuredResolver(selectedResolver(c, domain.NodeConfig{})); err != nil {
 			return command{}, err
@@ -650,6 +674,19 @@ func runEgress(ctx context.Context, c config, transport string) {
 		log.Fatal(err)
 	}
 	s := &domain.Service{Identity: tailnet.Identity, Gateways: gs, ResolverDial: resolverDial, SystemResolver: func(context.Context) (string, error) { return systemUpstream() }, PTRLookup: ptrLookup.Lookup}
+	if check := c.Egress.SelfCheck; check.enabled() {
+		backend := func(context.Context) (string, error) { return backendResolver, nil }
+		checkDial := resolverDial
+		if systemResolver {
+			backend = func(context.Context) (string, error) { return systemUpstream() }
+			checkDial = nil
+		}
+		name := ""
+		if check != nil {
+			name = check.Name
+		}
+		s.SelfCheck = &domain.SelfCheck{Check: domain.ResolverCheck(backend, checkDial, name), Interval: check.interval()}
+	}
 	if err := s.ServeTSNetGateway(ctx, server); err != nil && err != context.Canceled {
 		log.Fatal(err)
 	}
