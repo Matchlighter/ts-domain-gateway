@@ -461,11 +461,20 @@ func (a *Allocator) Remember(gateway, domain string, ip netip.Addr) {
 	a.RememberUntil(gateway, domain, ip, time.Time{})
 }
 
+// RememberUntil caches a mapping until expiry (zero means no expiry). For a
+// mapping that is already cached with the same address it extends the expiry,
+// so a renewed lease keeps its memory entry; it never shortens one and never
+// changes which address a name maps to.
 func (a *Allocator) RememberUntil(gateway, domain string, ip netip.Addr, expiry time.Time) {
 	key := gateway + "\x00" + domain
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if _, ok := a.byKey[key]; ok {
+	if existing, ok := a.byKey[key]; ok {
+		if existing == ip {
+			if current := a.expires[ip]; !current.IsZero() && (expiry.IsZero() || expiry.After(current)) {
+				a.expires[ip] = expiry
+			}
+		}
 		return
 	}
 	if _, ok := a.byIP[ip]; ok {

@@ -490,3 +490,55 @@ func TestGatewaySourceNeverReceivesSyntheticForwardAnswer(t *testing.T) {
 		t.Fatal("gateway source received synthetic DNS")
 	}
 }
+
+func TestSQLiteFailureDoesNotBreakKnownNames(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "allocations.db")
+	store, err := OpenAllocationStore(context.Background(), "sqlite://"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	lease := time.Hour
+	prefixes := []netip.Prefix{netip.MustParsePrefix("10.254.0.0/29")}
+	cache := NewAllocator()
+	ip, err := store.Allocate(context.Background(), cache, "tag:home", prefixes, "app.example.com", clock, lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Every later write now fails. Known names must still answer from memory.
+	store.Close()
+	later := clock.Add(30 * time.Minute) // past the renewal debounce, so a write is attempted
+	if got, found, err := store.LookupKey(context.Background(), cache, "tag:home", "app.example.com", later, lease); err != nil || !found || got != ip {
+		t.Fatalf("LookupKey after database failure = %s, %v, %v", got, found, err)
+	}
+	if mapping, found, err := store.Lookup(context.Background(), cache, ip, later.Add(time.Minute), lease); err != nil || !found || mapping.Domain != "app.example.com" {
+		t.Fatalf("Lookup after database failure = %#v, %v, %v", mapping, found, err)
+	}
+	if got, err := store.Allocate(context.Background(), cache, "tag:home", prefixes, "app.example.com", later.Add(2*time.Minute), lease); err != nil || got != ip {
+		t.Fatalf("Allocate of a known name after database failure = %s, %v", got, err)
+	}
+	// The renewed leases moved the memory expiry past the original hour.
+	if _, found := cache.LookupLive(ip, clock.Add(80*time.Minute)); !found {
+		t.Fatal("renewed memory entry expired at its original lease")
+	}
+	// A new mapping cannot be made durable, so it must still fail.
+	if _, err := store.Allocate(context.Background(), cache, "tag:home", prefixes, "new.example.com", later, lease); err == nil {
+		t.Fatal("new mapping succeeded without a database")
+	}
+}
+
+func TestRememberUntilExtendsButNeverShortensOrRemaps(t *testing.T) {
+	a := NewAllocator()
+	clock := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	ip := netip.MustParseAddr("10.254.0.1")
+	a.RememberUntil("tag:home", "app.example.com", ip, clock.Add(time.Hour))
+	a.RememberUntil("tag:home", "app.example.com", ip, clock.Add(2*time.Hour))
+	a.RememberUntil("tag:home", "app.example.com", ip, clock.Add(30*time.Minute))
+	a.RememberUntil("tag:home", "app.example.com", netip.MustParseAddr("10.254.0.2"), clock.Add(3*time.Hour))
+	if got, found := a.LookupKeyLive("tag:home", "app.example.com", clock.Add(90*time.Minute)); !found || got != ip {
+		t.Fatalf("after extension = %s, %v", got, found)
+	}
+	if _, found := a.LookupKeyLive("tag:home", "app.example.com", clock.Add(150*time.Minute)); found {
+		t.Fatal("a different address extended the original mapping")
+	}
+}

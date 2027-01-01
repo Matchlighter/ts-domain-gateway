@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/netip"
 	"net/url"
 	"os"
@@ -254,7 +255,25 @@ func (s *SQLStore) renew(ctx context.Context, gateway, domain string, now time.T
 		statement = `UPDATE domain_gateway_allocations SET expires_at = $1 WHERE gateway = $2 AND domain = $3`
 	}
 	_, err := s.db.ExecContext(ctx, statement, now.Add(lease).UnixNano(), gateway, domain)
+	if err != nil {
+		// Forget the attempt so the next query retries instead of waiting out
+		// the debounce window.
+		s.mu.Lock()
+		if s.lastRenewed[key] == now {
+			s.lastRenewed[key] = last
+		}
+		s.mu.Unlock()
+	}
 	return err
+}
+
+// renewBestEffort extends an existing mapping's lease. The mapping is already
+// known, so a failed write must not fail the DNS or PTR answer: the lease is
+// retried on the next query, and the in-memory expiry has already moved.
+func (s *SQLStore) renewBestEffort(ctx context.Context, gateway, domain string, now time.Time, lease time.Duration, force bool) {
+	if err := s.renew(ctx, gateway, domain, now, lease, force); err != nil {
+		log.Printf("domain-gateway: renewing lease for %q failed: %v", domain, err)
+	}
 }
 
 // Allocate treats RAM as an expiry-bounded cache; the shared registry decides
@@ -262,7 +281,8 @@ func (s *SQLStore) renew(ctx context.Context, gateway, domain string, now time.T
 func (s *SQLStore) Allocate(ctx context.Context, a *Allocator, gateway string, prefixes []netip.Prefix, domain string, now time.Time, lease time.Duration) (netip.Addr, error) {
 	if ip, ok := a.LookupKeyLive(gateway, domain, now); ok {
 		a.RememberUntil(gateway, domain, ip, now.Add(lease))
-		return ip, s.renew(ctx, gateway, domain, now, lease, false)
+		s.renewBestEffort(ctx, gateway, domain, now, lease, false)
+		return ip, nil
 	}
 	var value string
 	var expiry int64
@@ -277,7 +297,8 @@ func (s *SQLStore) Allocate(ctx context.Context, a *Allocator, gateway string, p
 			return netip.Addr{}, err
 		}
 		a.RememberUntil(gateway, domain, ip, now.Add(lease))
-		return ip, s.renew(ctx, gateway, domain, now, lease, true)
+		s.renewBestEffort(ctx, gateway, domain, now, lease, true)
+		return ip, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return netip.Addr{}, err
@@ -327,7 +348,8 @@ func (s *SQLStore) Allocate(ctx context.Context, a *Allocator, gateway string, p
 func (s *SQLStore) Lookup(ctx context.Context, a *Allocator, ip netip.Addr, now time.Time, lease time.Duration) (Mapping, bool, error) {
 	if mapping, ok := a.LookupLive(ip, now); ok {
 		a.RememberUntil(mapping.Gateway, mapping.Domain, ip, now.Add(lease))
-		return mapping, true, s.renew(ctx, mapping.Gateway, mapping.Domain, now, lease, false)
+		s.renewBestEffort(ctx, mapping.Gateway, mapping.Domain, now, lease, false)
+		return mapping, true, nil
 	}
 	var mapping Mapping
 	query := `SELECT gateway, domain FROM domain_gateway_allocations WHERE ip = ? AND expires_at > ?`
@@ -342,7 +364,8 @@ func (s *SQLStore) Lookup(ctx context.Context, a *Allocator, ip netip.Addr, now 
 		return Mapping{}, false, err
 	}
 	a.RememberUntil(mapping.Gateway, mapping.Domain, ip, now.Add(lease))
-	return mapping, true, s.renew(ctx, mapping.Gateway, mapping.Domain, now, lease, true)
+	s.renewBestEffort(ctx, mapping.Gateway, mapping.Domain, now, lease, true)
+	return mapping, true, nil
 }
 
 // LookupKey returns a still-live mapping without requiring its historical
@@ -350,7 +373,9 @@ func (s *SQLStore) Lookup(ctx context.Context, a *Allocator, ip netip.Addr, now 
 // a temporary route observation failure cannot churn an existing lease.
 func (s *SQLStore) LookupKey(ctx context.Context, a *Allocator, gateway, domain string, now time.Time, lease time.Duration) (netip.Addr, bool, error) {
 	if ip, ok := a.LookupKeyLive(gateway, domain, now); ok {
-		return ip, true, s.renew(ctx, gateway, domain, now, lease, false)
+		a.RememberUntil(gateway, domain, ip, now.Add(lease))
+		s.renewBestEffort(ctx, gateway, domain, now, lease, false)
+		return ip, true, nil
 	}
 	query := `SELECT ip FROM domain_gateway_allocations WHERE gateway = ? AND domain = ? AND expires_at > ?`
 	if s.postgres {
@@ -368,7 +393,8 @@ func (s *SQLStore) LookupKey(ctx context.Context, a *Allocator, gateway, domain 
 		return netip.Addr{}, false, err
 	}
 	a.RememberUntil(gateway, domain, ip, now.Add(lease))
-	return ip, true, s.renew(ctx, gateway, domain, now, lease, true)
+	s.renewBestEffort(ctx, gateway, domain, now, lease, true)
+	return ip, true, nil
 }
 
 func (a *Allocator) Load(path string) error {
