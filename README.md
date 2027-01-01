@@ -123,6 +123,16 @@ They guys at Tailscale are _smart_ - they made a policy engine that is extensibl
   // "database": "postgres://domain_gateway:secret@db.example:5432/domain_gateway?sslmode=require",
   "database": "sqlite://./dgw.db",
 
+  // DNS role only. How long a mapping lives without being queried (default
+  // 720h, 30 days). A and PTR queries both count; synthetic answers use a
+  // 60s TTL.
+  // "allocation_lease": "720h",
+
+  // DNS role only. Most new names one client may create that are still live
+  // (default 5000; negative turns the cap off). Stops a wildcard grant from
+  // creating endless names.
+  // "max_names_per_client": 5000,
+
   // DNS role only. This node's share of every synthetic range; see "Slices".
   // Omit for a single DNS node.
   // "slice": { "index": 0, "count": 4 },
@@ -252,7 +262,7 @@ range, so two nodes never issue the same address:
   free address, so recently freed addresses are not handed out first.
 - A node answers A and PTR for every mapping it knows, in any slice.
 - DNS warns when a slice is 80% full. If one fills: shorten
-  `allocation_lease`, lower `count` or enlarge the range.
+  `allocation_lease` first, then lower `count` or enlarge the range.
 - Changing `count`: stop all DNS nodes, change it everywhere, restart. Existing
   mappings stay valid.
 
@@ -301,6 +311,18 @@ catches up on its next pull.
 - Adding a DNS node: give it an unused `index` and the same `count`. It
   pulls, then allocates. Replacing one: shut the old one down for good first,
   then reuse its `index`; the new one pulls before allocating.
+
+#### Retention and reuse
+- Synthetic A and PTR answers have a 60s TTL.
+- A mapping lives until it goes `allocation_lease` (default 30 days) without
+  an A or PTR query. `last_seen` is kept in memory, written to disk at most
+  hourly, and shared with peers by pull, so a query on any node keeps it alive.
+- Only the node that owns the slice reuses an address, and only when its
+  mapping is past retention **and** the node has pulled from every known peer
+  since it expired, so no peer can still hold a newer `last_seen`. An isolated
+  node never reuses addresses. Reusable mappings are then deleted.
+- Each client may have at most `max_names_per_client` live names it created on
+  a node (in memory, per node). New names past that get SERVFAIL.
 
 #### Push, the preferred node and isolation
 When a node issues a new mapping it saves it, then pushes it to every peer in

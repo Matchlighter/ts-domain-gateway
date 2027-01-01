@@ -74,6 +74,16 @@ func (l AllocationLifecycle) Allocate(ctx context.Context, gateway string, range
 	return ip, err
 }
 
+// Known reports whether a live mapping for the name already exists.
+func (l AllocationLifecycle) Known(ctx context.Context, gateway, domain string) bool {
+	if l.Store != nil {
+		_, found, err := l.Store.LookupKey(ctx, l.Allocator, gateway, domain, l.now(), l.lease())
+		return err == nil && found
+	}
+	_, found := l.Allocator.LookupKeyLive(gateway, domain, l.now())
+	return found
+}
+
 func (l AllocationLifecycle) Lookup(ctx context.Context, ip netip.Addr) (Mapping, bool) {
 	if l.Store == nil {
 		return l.Allocator.Lookup(ip)

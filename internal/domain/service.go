@@ -240,6 +240,9 @@ type Service struct {
 	Denied         atomic.Uint64
 	Lease          time.Duration
 	Now            func() time.Time
+	// NameLimit caps how many live names one client may create. A wildcard
+	// grant would otherwise let a client create endless names.
+	NameLimit *NameLimit
 }
 
 type DNSOutcome uint8
@@ -302,10 +305,19 @@ func (s *Service) DNSAnswer(ctx context.Context, source netip.Addr, name string)
 		return netip.Addr{}, DNSPassthrough
 	}
 	gateway := rangeKey(ranges)
-	ip, err := s.lifecycle().Allocate(ctx, gateway, ranges, name)
+	lifecycle := s.lifecycle()
+	limited := s.NameLimit != nil && !lifecycle.Known(ctx, gateway, name)
+	if limited && !s.NameLimit.Allow(source, gateway, name, lifecycle.now(), lifecycle.lease()) {
+		s.Passthrough.Add(1)
+		return netip.Addr{}, DNSUnavailable
+	}
+	ip, err := lifecycle.Allocate(ctx, gateway, ranges, name)
 	if err != nil {
 		s.Passthrough.Add(1)
 		return netip.Addr{}, DNSUnavailable
+	}
+	if limited {
+		s.NameLimit.Record(source, gateway, name, lifecycle.now())
 	}
 	s.Synthesized.Add(1)
 	return ip, DNSSynthesized

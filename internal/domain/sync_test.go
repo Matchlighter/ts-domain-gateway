@@ -31,6 +31,7 @@ type syncNode struct {
 	store  *SliceStore
 	syncer *Syncer
 	server *httptest.Server
+	addr   string
 	logs   *logSink
 }
 
@@ -97,7 +98,7 @@ func newSyncCluster(t *testing.T, slices ...Slice) *syncCluster {
 
 func (c *syncCluster) openNode(path string, slice Slice, index int) *syncNode {
 	logs := &logSink{}
-	store, err := OpenSliceStore(context.Background(), "sqlite://"+path, SliceStoreOptions{Slice: slice, Logf: logs.logf})
+	store, err := OpenSliceStore(context.Background(), "sqlite://"+path, SliceStoreOptions{Slice: slice, Lease: time.Hour, Logf: logs.logf})
 	if err != nil {
 		c.t.Fatal(err)
 	}
@@ -115,14 +116,15 @@ func (c *syncCluster) openNode(path string, slice Slice, index int) *syncNode {
 			defer c.mu.Unlock()
 			var peers []string
 			for _, j := range c.peers[index] {
-				if server := c.nodes[j].server; server != nil {
-					peers = append(peers, server.Listener.Addr().String())
-				}
+				// A stopped node stays listed at its old address, as a
+				// tagged node that is down does.
+				peers = append(peers, c.nodes[j].addr)
 			}
 			return peers, nil
 		},
 	}
-	node.server = httptest.NewServer(node.syncer)
+	node.server = newSyncServer(node.syncer)
+	node.addr = node.server.Listener.Addr().String()
 	c.t.Cleanup(func() {
 		if node.server != nil {
 			node.server.Close()
@@ -263,10 +265,7 @@ func TestEmptyDatabaseWaitsForFirstPull(t *testing.T) {
 		t.Fatalf("allocated after a failed pull: %v", err)
 	}
 	// A brand-new cluster: a peer answering with an empty list is enough.
-	server := httptest.NewServer(c.nodes[1].syncer)
-	c.mu.Lock()
-	c.nodes[1].server = server
-	c.mu.Unlock()
+	c.restart(1)
 	if err := c.pull(0); err != nil {
 		t.Fatal(err)
 	}
@@ -509,4 +508,15 @@ func TestDatabaseWithMappingsFromBeforeSyncCountsAsIntact(t *testing.T) {
 	if !after.Synced() {
 		t.Fatal("a database with mappings was treated as empty")
 	}
+}
+
+func newSyncServer(syncer *Syncer) *httptest.Server { return httptest.NewServer(syncer) }
+
+// restart serves a stopped node again, on a new address.
+func (c *syncCluster) restart(i int) {
+	server := newSyncServer(c.nodes[i].syncer)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.nodes[i].server = server
+	c.nodes[i].addr = server.Listener.Addr().String()
 }

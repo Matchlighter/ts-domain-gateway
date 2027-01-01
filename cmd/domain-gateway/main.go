@@ -29,6 +29,7 @@ type config struct {
 	TailscaledSocket          string        `json:"tailscaled_socket"`
 	Database                  string        `json:"database"`
 	AllocationLease           string        `json:"allocation_lease"`
+	MaxNamesPerClient         int           `json:"max_names_per_client"`
 	UpstreamResolver          string        `json:"upstream_resolver"`
 	UpstreamResolverInterface string        `json:"upstream_resolver_interface"`
 	Egress                    *egressConfig `json:"egress"`
@@ -667,7 +668,7 @@ func runDNS(ctx context.Context, c config, transport string, bootstrap bool) {
 		log.Fatal(err)
 	}
 	alloc := domain.NewAllocator()
-	lease := time.Hour
+	lease := domain.DefaultRetention
 	if c.AllocationLease != "" {
 		lease, _ = time.ParseDuration(c.AllocationLease)
 	}
@@ -681,7 +682,7 @@ func runDNS(ctx context.Context, c config, transport string, bootstrap bool) {
 		syncer := startSync(ctx, c, tailnet, sliceStore, lease, bootstrap)
 		store = &domain.Replicator{Store: sliceStore, Syncer: syncer}
 	}
-	s := &domain.Service{Identity: tailnet.Identity, Gateways: map[string]domain.Gateway{}, Allocations: alloc, Lifecycle: &domain.AllocationLifecycle{Allocator: alloc, Store: store, Lease: lease}}
+	s := &domain.Service{Identity: tailnet.Identity, Gateways: map[string]domain.Gateway{}, Allocations: alloc, Lifecycle: &domain.AllocationLifecycle{Allocator: alloc, Store: store, Lease: lease}, NameLimit: nameLimit(c)}
 	conn, err := tailnet.listenUDP(dnsListenAddress(c.Listen, tailnet.IP))
 	if err != nil {
 		log.Fatal(err)
@@ -730,6 +731,18 @@ func runDNS(ctx context.Context, c config, transport string, bootstrap bool) {
 			}
 		},
 	}).Serve(ctx, conn)
+}
+
+// nameLimit returns the per-client cap on new names; a negative
+// max_names_per_client turns it off.
+func nameLimit(c config) *domain.NameLimit {
+	switch {
+	case c.MaxNamesPerClient < 0:
+		return nil
+	case c.MaxNamesPerClient == 0:
+		return &domain.NameLimit{Max: domain.DefaultMaxNamesPerClient}
+	}
+	return &domain.NameLimit{Max: c.MaxNamesPerClient}
 }
 
 // startSync serves this node's mappings to its DNS peers and pulls theirs.

@@ -371,6 +371,7 @@ func (y *Syncer) PullOnce(ctx context.Context) error {
 		y.noPeers()
 		return errors.New("no DNS peers found")
 	}
+	roundStart := y.now()
 	results := make([]PullResult, len(peers))
 	var wg sync.WaitGroup
 	for i, peer := range peers {
@@ -405,6 +406,16 @@ func (y *Syncer) PullOnce(ctx context.Context) error {
 		}
 		if err := y.Store.MarkSynced(ctx); err != nil {
 			y.logf("domain-gateway: recording the first pull failed: %v", err)
+		}
+	}
+	if succeeded == len(peers) {
+		// Every known peer has been pulled since roundStart, so none can
+		// still hold a newer last_seen for a mapping that expired before it.
+		y.Store.SetReuseHorizon(roundStart)
+		if pruned, err := y.Store.Prune(ctx, y.now(), y.lease()); err != nil {
+			y.logf("domain-gateway: pruning expired mappings failed: %v", err)
+		} else if pruned > 0 {
+			y.logf("domain-gateway: pruned %d expired mappings", pruned)
 		}
 	}
 	if succeeded == 0 {

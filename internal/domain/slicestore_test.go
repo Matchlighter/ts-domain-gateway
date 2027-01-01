@@ -57,7 +57,7 @@ func openTestSliceStore(t *testing.T, path string, slice Slice) (*SliceStore, *[
 	if path != "" {
 		url = "sqlite://" + path
 	}
-	store, err := OpenSliceStore(context.Background(), url, SliceStoreOptions{Slice: slice, Logf: func(format string, args ...any) {
+	store, err := OpenSliceStore(context.Background(), url, SliceStoreOptions{Slice: slice, Lease: time.Hour, Logf: func(format string, args ...any) {
 		mu.Lock()
 		defer mu.Unlock()
 		*logged = append(*logged, fmt.Sprintf(format, args...))
