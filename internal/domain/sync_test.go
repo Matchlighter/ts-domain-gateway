@@ -369,7 +369,7 @@ func TestMergeRules(t *testing.T) {
 	lookup := func(ip string) (string, time.Time, bool) {
 		store.mu.Lock()
 		defer store.mu.Unlock()
-		record, ok := store.byIP[netip.MustParseAddr(ip)]
+		record, ok := store.byIP[slot{"", netip.MustParseAddr(ip)}]
 		if !ok || !live(record, now, time.Hour) {
 			return "", time.Time{}, false
 		}

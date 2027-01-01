@@ -45,6 +45,14 @@ type Service struct {
 	// BackendDial connects to a backend; nil uses the host network. Tests
 	// replace it.
 	BackendDial func(context.Context, string, string) (net.Conn, error)
+	// PerIdentity gives each client identity (its tailnet address) its own
+	// address space: the same synthetic IP can mean different names for
+	// different clients. Egress then has to send the client with its PTR
+	// query.
+	PerIdentity bool
+	// PTRLookupFrom, when set, recovers a name for one client and
+	// destination. Egress uses it with per-identity DNS nodes.
+	PTRLookupFrom func(ctx context.Context, client, ip netip.Addr) ([]string, error)
 	// NameLimit caps how many live names one client may create. A wildcard
 	// grant would otherwise let a client create endless names.
 	NameLimit *NameLimit
@@ -110,6 +118,9 @@ func (s *Service) DNSAnswer(ctx context.Context, source netip.Addr, name string)
 		return netip.Addr{}, DNSPassthrough
 	}
 	gateway := rangeKey(ranges)
+	if s.PerIdentity {
+		gateway = ScopedGateway(source.Unmap().String(), gateway)
+	}
 	lifecycle := s.lifecycle()
 	limited := s.NameLimit != nil && !lifecycle.Known(ctx, gateway, name)
 	if limited && !s.NameLimit.Allow(source, gateway, name, lifecycle.now(), lifecycle.lease()) {
@@ -132,6 +143,30 @@ func (s *Service) DNSAnswer(ctx context.Context, source netip.Addr, name string)
 // shared allocation authority so any DNS replica can answer a peer's PTR.
 func (s *Service) PTRMapping(ctx context.Context, ip netip.Addr) (Mapping, bool) {
 	return s.lifecycle().Lookup(ctx, ip)
+}
+
+// ScopedLookup is a store that can answer PTR within an identity scope.
+type ScopedLookup interface {
+	LookupScoped(ctx context.Context, scope string, ip netip.Addr, now time.Time, lease time.Duration) (Mapping, bool, error)
+}
+
+// PTRMappingFor resolves ip as client sees it. Without PerIdentity it is
+// PTRMapping. The returned mapping's Gateway is the plain range key.
+func (s *Service) PTRMappingFor(ctx context.Context, client, ip netip.Addr) (Mapping, bool) {
+	if !s.PerIdentity {
+		return s.PTRMapping(ctx, ip)
+	}
+	lifecycle := s.lifecycle()
+	scoped, ok := lifecycle.Store.(ScopedLookup)
+	if !ok || !client.IsValid() {
+		return Mapping{}, false
+	}
+	mapping, found, err := scoped.LookupScoped(ctx, client.Unmap().String(), ip, lifecycle.now(), lifecycle.lease())
+	if err != nil || !found {
+		return Mapping{}, false
+	}
+	mapping.Gateway = rangesOf(mapping.Gateway)
+	return mapping, true
 }
 func (s *Service) Flow(ctx context.Context, source, destination netip.Addr, proto string, port uint16) (Mapping, Gateway, bool) {
 	m, ok := s.PTRMapping(ctx, destination)

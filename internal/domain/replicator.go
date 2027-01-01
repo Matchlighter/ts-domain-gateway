@@ -115,7 +115,7 @@ func (r *Replicator) allocate(ctx context.Context, gateway string, prefixes []ne
 	reachable := r.Syncer.Reachable()
 	isolated := len(reachable) == 0
 	if known {
-		r.Store.touch(ctx, ip, r.now())
+		r.Store.touch(ctx, slot{scopeOf(gateway), ip}, r.now())
 		switch {
 		case replicated:
 			return ip, nil
@@ -124,7 +124,7 @@ func (r *Replicator) allocate(ctx context.Context, gateway string, prefixes []ne
 			return ip, nil
 		}
 		// A peer is reachable but does not have it yet: answer and repair.
-		r.push(ctx, ip, lease, 0)
+		r.push(ctx, gateway, ip, lease, 0)
 		return ip, nil
 	}
 	if isolated {
@@ -147,13 +147,13 @@ func (r *Replicator) issue(ctx context.Context, gateway string, prefixes []netip
 	if err != nil {
 		return netip.Addr{}, err
 	}
-	r.push(ctx, ip, lease, ackWait)
+	r.push(ctx, gateway, ip, lease, ackWait)
 	return ip, nil
 }
 
 // push sends one mapping to every peer. With wait 0 it does not block.
-func (r *Replicator) push(ctx context.Context, ip netip.Addr, lease time.Duration, wait time.Duration) {
-	record, ok := r.Store.Record(ip, r.now(), lease)
+func (r *Replicator) push(ctx context.Context, gateway string, ip netip.Addr, lease time.Duration, wait time.Duration) {
+	record, ok := r.Store.Record(gateway, ip, r.now(), lease)
 	if !ok {
 		return
 	}
@@ -176,11 +176,14 @@ func (r *Replicator) LookupKey(ctx context.Context, a *Allocator, gateway, domai
 		return netip.Addr{}, false, nil
 	}
 	if !replicated {
-		r.push(ctx, ip, lease, 0)
+		r.push(ctx, gateway, ip, lease, 0)
 	}
-	r.Store.touch(ctx, ip, now)
+	r.Store.touch(ctx, slot{scopeOf(gateway), ip}, now)
 	return ip, true, nil
 }
 func (r *Replicator) Lookup(ctx context.Context, a *Allocator, ip netip.Addr, now time.Time, lease time.Duration) (Mapping, bool, error) {
 	return r.Store.Lookup(ctx, a, ip, now, lease)
+}
+func (r *Replicator) LookupScoped(ctx context.Context, scope string, ip netip.Addr, now time.Time, lease time.Duration) (Mapping, bool, error) {
+	return r.Store.LookupScoped(ctx, scope, ip, now, lease)
 }

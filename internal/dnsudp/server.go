@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/pires/go-proxyproto"
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 // SyntheticTTL is the TTL, in seconds, of synthetic A and PTR answers. It is
@@ -29,6 +30,9 @@ const (
 type Question struct {
 	Name string
 	Type uint16
+	// ClientSubnet is the query's EDNS Client Subnet, if it carries one.
+	// Egress uses it to scope a PTR query to a client identity.
+	ClientSubnet netip.Prefix
 }
 
 // Outcome describes how a domain decision should be represented on the wire.
@@ -194,7 +198,78 @@ func parseQuestion(request []byte) (Question, int, bool) {
 	if p+4 > len(request) {
 		return Question{}, 0, false
 	}
-	return Question{Name: strings.Join(labels, "."), Type: binary.BigEndian.Uint16(request[p : p+2])}, p + 4, true
+	question := Question{Name: strings.Join(labels, "."), Type: binary.BigEndian.Uint16(request[p : p+2])}
+	if binary.BigEndian.Uint16(request[10:12]) != 0 {
+		question.ClientSubnet = clientSubnet(request)
+	}
+	return question, p + 4, true
+}
+
+// clientSubnet returns the EDNS Client Subnet (RFC 7871) option of a query,
+// if any.
+func clientSubnet(request []byte) netip.Prefix {
+	var parser dnsmessage.Parser
+	if _, err := parser.Start(request); err != nil {
+		return netip.Prefix{}
+	}
+	if err := parser.SkipAllQuestions(); err != nil {
+		return netip.Prefix{}
+	}
+	if err := parser.SkipAllAnswers(); err != nil {
+		return netip.Prefix{}
+	}
+	if err := parser.SkipAllAuthorities(); err != nil {
+		return netip.Prefix{}
+	}
+	for {
+		header, err := parser.AdditionalHeader()
+		if err != nil {
+			return netip.Prefix{}
+		}
+		if header.Type != dnsmessage.TypeOPT {
+			if err := parser.SkipAdditional(); err != nil {
+				return netip.Prefix{}
+			}
+			continue
+		}
+		opt, err := parser.OPTResource()
+		if err != nil {
+			return netip.Prefix{}
+		}
+		for _, option := range opt.Options {
+			if option.Code == optionClientSubnet {
+				return decodeClientSubnet(option.Data)
+			}
+		}
+		return netip.Prefix{}
+	}
+}
+
+const optionClientSubnet = 8
+
+func decodeClientSubnet(data []byte) netip.Prefix {
+	if len(data) < 4 {
+		return netip.Prefix{}
+	}
+	family, bits := binary.BigEndian.Uint16(data[0:2]), int(data[2])
+	address := data[4:]
+	switch family {
+	case 1:
+		if bits > 32 || len(address) > 4 {
+			return netip.Prefix{}
+		}
+		var b [4]byte
+		copy(b[:], address)
+		return netip.PrefixFrom(netip.AddrFrom4(b), bits).Masked()
+	case 2:
+		if bits > 128 || len(address) > 16 {
+			return netip.Prefix{}
+		}
+		var b [16]byte
+		copy(b[:], address)
+		return netip.PrefixFrom(netip.AddrFrom16(b), bits).Masked()
+	}
+	return netip.Prefix{}
 }
 
 func sourceIP(source net.Addr) netip.Addr {
