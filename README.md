@@ -57,9 +57,11 @@ They guys at Tailscale are _smart_ - they made a policy engine that is extensibl
         },
         {
             // Make sure your users (and the Egress) can perform DNS queries against
+            // the DNS nodes. Egress needs this for PTR lookups, so use the tag your
+            // egress nodes actually carry (the same one as in `via` below).
             "src": [
                 "group:whatever",
-                "tag:dgw-egress"
+                "tag:dgw-egress-1"
             ],
             "dst": [ "tag:dgw-dns" ],
             "ip": [ "udp:53" ]
@@ -79,7 +81,7 @@ They guys at Tailscale are _smart_ - they made a policy engine that is extensibl
     "nodeAttrs": [{
             "target": [
                 "tag:dgw-dns",
-                "tag:dgw-egress",
+                "tag:dgw-egress-1",
             ],
             "app": {
                 "matchlighter.net/domain-gateway": [{
@@ -134,14 +136,21 @@ They guys at Tailscale are _smart_ - they made a policy engine that is extensibl
   "egress": {
     "ranges": ["10.254.0.0/18"],
 
-    // Optional IP address (optionally with port) of the internal DNS authority
-    // for synthetic-address PTR recovery. An omitted port defaults to 53; backend DNS follows capability, NodeAttr,
-    // and upstream_resolver precedence below.
-    "ptr_resolver": "192.0.2.53",
+    // DNS nodes that egress asks to turn a synthetic IP back into its domain
+    // (PTR). A string or a list; each entry is one of:
+    //   "tag:<name>"  every tailnet node with this tag, read live (recommended)
+    //   "auto"        the resolvers in the tailnet's DNS settings, read live
+    //   "ip[:port]"   a fixed address; the port defaults to 53
+    // All are asked at once; see "PTR lookup" below. Backend DNS follows
+    // capability, NodeAttr, and upstream_resolver precedence above.
+    "ptr_resolver": "tag:dgw-dns",
+    // "ptr_resolver": ["192.0.2.53", "192.0.2.54:5353"],
+    // "ptr_resolver": ["tag:dgw-dns", "192.0.2.53"],
 
-    // Backend resolver transport in tsnet mode: auto uses tailnet only when
-    // an active peer subnet route contains the resolver IP; otherwise
-    // it uses the host network. Set tailnet or host to force that path.
+    // PTR transport in tsnet mode for ip and auto entries: auto uses tailnet
+    // when the address is a tailnet node or inside an active peer subnet
+    // route; otherwise it uses the host network. Set tailnet or host to force
+    // that path. tag entries always use the tailnet.
     "ptr_resolver_interface": "auto"
   },
 
@@ -165,6 +174,31 @@ They guys at Tailscale are _smart_ - they made a policy engine that is extensibl
   },
 }
 ```
+
+### PTR lookup
+Egress is stateless: for each new connection it asks the DNS nodes which domain
+a synthetic IP stands for.
+
+- Every resolver from `ptr_resolver` is asked in parallel. An unanswered query is
+  sent again after 250ms, and the lookup gives up after 1s. The first node that
+  knows the name wins, so a dead DNS node adds no delay.
+- If another node later answers with a different name, egress logs an error and
+  drops its cached answer. That means two DNS nodes issued the same address.
+- Answers are cached for 60s. Misses are never cached. While no DNS node can be
+  reached at all, a cached answer is reused for up to 1h.
+- `tag:` entries follow nodes being added, removed or re-addressed with no egress
+  change. Offline nodes are skipped unless that leaves none. If a tag matches no
+  node at startup, egress logs it and keeps running. Egress must be allowed to
+  reach the tagged nodes on `udp:53` (see the policy above). `tag:` takes one
+  tag, not the `.tags` expression syntax.
+- `auto` re-reads the tailnet's DNS settings every few seconds and picks the
+  resolvers Tailscale itself would use for the reverse name: a matching split-DNS
+  route first, then the global resolvers, then the fallback resolvers. DoH and
+  other URL resolvers are skipped.
+- Unset, tsnet mode uses the tailnet's advertised resolvers as read once at
+  startup, and tailscaled mode uses the host's resolver. This is not recommended
+  for several DNS nodes: the startup snapshot goes stale, and it may include
+  servers that know nothing about synthetic IPs.
 
 ## Running
 

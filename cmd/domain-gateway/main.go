@@ -38,9 +38,34 @@ type config struct {
 // egressConfig is the local startup authority for one egress instance. Its
 // ranges must be advertised by egress and exactly match the policy grant.
 type egressConfig struct {
-	Ranges               []string `json:"ranges"`
-	PTRResolver          string   `json:"ptr_resolver"`
-	PTRResolverInterface string   `json:"ptr_resolver_interface"`
+	Ranges               []string        `json:"ranges"`
+	PTRResolver          ptrResolverList `json:"ptr_resolver"`
+	PTRResolverInterface string          `json:"ptr_resolver_interface"`
+}
+
+// ptrResolverList is ptr_resolver: one entry or a list of them. Each entry is
+// "auto", "tag:<name>" or ip[:port].
+type ptrResolverList []string
+
+func (l *ptrResolverList) UnmarshalJSON(data []byte) error {
+	var one string
+	if err := json.Unmarshal(data, &one); err == nil {
+		if one == "" {
+			*l = nil
+		} else {
+			*l = ptrResolverList{one}
+		}
+		return nil
+	}
+	var many []string
+	if err := json.Unmarshal(data, &many); err != nil {
+		return fmt.Errorf("egress.ptr_resolver must be a string or a list of strings")
+	}
+	if len(many) == 0 {
+		return fmt.Errorf("egress.ptr_resolver list is empty; omit it to use the default")
+	}
+	*l = many
+	return nil
 }
 
 // localEgressGatewayKey names the single local gateway entry used for egress
@@ -353,43 +378,59 @@ func autoUsesTailnet(status *ipnstate.Status, resolver string) bool {
 	return tailnetResolver(status, resolver) || peerRoutesContainResolver(status, resolver)
 }
 
-// egressPTRResolver returns the egress-local DNS authority used to recover a
-// synthetic address's domain. Backend resolution is selected from the appcap.
-func egressPTRResolver(c config) (string, bool, error) {
-	if c.Egress == nil || c.Egress.PTRResolver == "" {
-		return "", false, nil
+// egressPTRResolver parses ptr_resolver. configured is false when it is unset,
+// which keeps each transport's default PTR path.
+func egressPTRResolver(c config) ([]domain.PTRTarget, bool, error) {
+	if c.Egress == nil || len(c.Egress.PTRResolver) == 0 {
+		return nil, false, nil
 	}
-	resolver := c.Egress.PTRResolver
-	if _, _, err := net.SplitHostPort(resolver); err != nil {
-		resolver = net.JoinHostPort(resolver, "53")
+	targets := make([]domain.PTRTarget, 0, len(c.Egress.PTRResolver))
+	for _, raw := range c.Egress.PTRResolver {
+		target, err := domain.ParsePTRTarget(raw)
+		if err != nil {
+			return nil, false, err
+		}
+		targets = append(targets, target)
 	}
-	host, _, err := net.SplitHostPort(resolver)
-	if err != nil || net.ParseIP(host) == nil {
-		return "", false, fmt.Errorf("invalid egress PTR resolver IP %q", c.Egress.PTRResolver)
+	return targets, true, nil
+}
+
+// newPTRResolver builds the parallel PTR lookup shared by every egress path,
+// with its default timeouts, retransmit, and caching.
+func newPTRResolver(endpoints func(context.Context, string) ([]domain.PTREndpoint, error), dial func(context.Context, string, domain.PTREndpoint) (net.Conn, error)) *domain.PTRResolver {
+	return &domain.PTRResolver{Endpoints: endpoints, Dial: dial}
+}
+
+// staticPTREndpoints returns a fixed set of resolver addresses.
+func staticPTREndpoints(addresses []string) func(context.Context, string) ([]domain.PTREndpoint, error) {
+	endpoints := make([]domain.PTREndpoint, len(addresses))
+	for i, address := range addresses {
+		endpoints[i] = domain.PTREndpoint{Address: address}
 	}
-	_, port, _ := net.SplitHostPort(resolver)
-	if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
-		return "", false, fmt.Errorf("invalid egress PTR resolver IP %q", c.Egress.PTRResolver)
+	return func(context.Context, string) ([]domain.PTREndpoint, error) { return endpoints, nil }
+}
+
+// logEmptyPTRTargets warns at startup about tag or auto entries that find no
+// DNS node yet. Egress keeps running; the entries are re-read on every
+// lookup, so the nodes are used as soon as they appear.
+func logEmptyPTRTargets(ctx context.Context, endpoints *domain.PTREndpoints) {
+	for _, target := range endpoints.Targets {
+		if target.Kind == domain.PTRTargetAddress {
+			continue
+		}
+		probe := &domain.PTREndpoints{Targets: []domain.PTRTarget{target}, Nodes: endpoints.Nodes, DNS: endpoints.DNS}
+		if _, err := probe.Resolve(ctx, "in-addr.arpa."); err != nil {
+			log.Printf("domain-gateway: egress.ptr_resolver currently finds no DNS node: %v", err)
+		}
 	}
-	return resolver, true, nil
 }
 
 // lookupPTR queries the synthetic-address authority using the configured
-// egress DNS path. Auto routing recognizes control-plane Tailnet members and
-// peer-advertised subnet routes.
+// egress DNS path. All resolvers are asked at once.
 func lookupPTR(ctx context.Context, ip netip.Addr, resolvers []string, dial domain.ResolverDial) ([]string, error) {
-	var last error
-	for _, dnsAddr := range resolvers {
-		resolver := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			return dial(ctx, network, dnsAddr)
-		}}
-		names, err := resolver.LookupAddr(ctx, ip.String())
-		if err == nil && len(names) != 0 {
-			return names, nil
-		}
-		last = err
-	}
-	return nil, last
+	return newPTRResolver(staticPTREndpoints(resolvers), func(ctx context.Context, network string, endpoint domain.PTREndpoint) (net.Conn, error) {
+		return dial(ctx, network, endpoint.Address)
+	}).Lookup(ctx, ip)
 }
 
 func configPath(args []string) (string, error) {
@@ -431,16 +472,17 @@ func runEgress(ctx context.Context, c config, transport string) {
 			log.Fatal(err)
 		}
 		s := &domain.Service{Identity: tailnet.Identity, Gateways: gs, SystemResolver: func(context.Context) (string, error) { return systemUpstream() }}
-		if ptrResolver, configured, err := egressPTRResolver(c); err != nil {
+		if targets, configured, err := egressPTRResolver(c); err != nil {
 			log.Fatal(err)
 		} else if configured {
+			// The host routes tailnet addresses through tailscaled, so every
+			// entry, tags included, is dialed from the host network.
+			endpoints := &domain.PTREndpoints{Targets: targets, Nodes: tailnet.Nodes, DNS: tailnet.DNS}
+			logEmptyPTRTargets(ctx, endpoints)
 			dialer := net.Dialer{}
-			s.PTRLookup = func(ctx context.Context, ip netip.Addr) ([]string, error) {
-				resolver := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-					return dialer.DialContext(ctx, network, ptrResolver)
-				}}
-				return resolver.LookupAddr(ctx, ip.String())
-			}
+			s.PTRLookup = newPTRResolver(endpoints.Resolve, func(ctx context.Context, network string, endpoint domain.PTREndpoint) (net.Conn, error) {
+				return dialer.DialContext(ctx, network, endpoint.Address)
+			}).Lookup
 		}
 		if err := s.ServeTCP(ctx, c.GatewayListen); err != nil {
 			log.Fatal(err)
@@ -489,21 +531,31 @@ func runEgress(ctx context.Context, c config, transport string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	ptrResolver, configured, err := egressPTRResolver(c)
+	targets, configured, err := egressPTRResolver(c)
 	if err != nil {
 		log.Fatal(err)
 	}
-	var dnsResolvers []string
+	ptrDial := func(ctx context.Context, network string, endpoint domain.PTREndpoint) (net.Conn, error) {
+		if endpoint.Tailnet {
+			return server.Dial(ctx, network, endpoint.Address)
+		}
+		return ptrResolverDial(ctx, network, endpoint.Address)
+	}
+	var ptrLookup *domain.PTRResolver
 	if configured {
-		dnsResolvers = []string{ptrResolver}
+		endpoints := &domain.PTREndpoints{Targets: targets, Nodes: tailnet.Nodes, DNS: tailnet.DNS}
+		logEmptyPTRTargets(ctx, endpoints)
+		ptrLookup = newPTRResolver(endpoints.Resolve, ptrDial)
 	} else {
-		dnsConfig, err := client.DNSConfig(ctx)
-		if err != nil || len(dnsConfig.Resolvers) == 0 {
+		// Unset keeps the original behavior: the advertised resolvers as read
+		// at startup. "auto" reads them live instead.
+		dnsConfig, err := tailnet.DNS.DNSConfig(ctx)
+		if err != nil {
 			log.Fatal("userspace gateway requires egress.ptr_resolver or an advertised Tailscale DNS resolver")
 		}
-		dnsResolvers = make([]string, 0, len(dnsConfig.Resolvers))
+		var dnsResolvers []string
 		for _, resolver := range dnsConfig.Resolvers {
-			if resolver.Addr == "" {
+			if resolver == nil || resolver.Addr == "" {
 				continue
 			}
 			addr := resolver.Addr
@@ -515,14 +567,13 @@ func runEgress(ctx context.Context, c config, transport string) {
 		if len(dnsResolvers) == 0 {
 			log.Fatal("userspace gateway requires egress.ptr_resolver or an advertised Tailscale DNS resolver")
 		}
+		ptrLookup = newPTRResolver(staticPTREndpoints(dnsResolvers), ptrDial)
 	}
 	gs, err := egressGateways(c, backendResolver, systemResolver)
 	if err != nil {
 		log.Fatal(err)
 	}
-	s := &domain.Service{Identity: tailnet.Identity, Gateways: gs, ResolverDial: resolverDial, SystemResolver: func(context.Context) (string, error) { return systemUpstream() }, PTRLookup: func(ctx context.Context, ip netip.Addr) ([]string, error) {
-		return lookupPTR(ctx, ip, dnsResolvers, ptrResolverDial)
-	}}
+	s := &domain.Service{Identity: tailnet.Identity, Gateways: gs, ResolverDial: resolverDial, SystemResolver: func(context.Context) (string, error) { return systemUpstream() }, PTRLookup: ptrLookup.Lookup}
 	if err := s.ServeTSNetGateway(ctx, server); err != nil && err != context.Canceled {
 		log.Fatal(err)
 	}

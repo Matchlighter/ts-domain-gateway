@@ -26,24 +26,36 @@ func TestParseCommandSeparatesRoleTransportAndConfig(t *testing.T) {
 	if cmd.Role != "egress" || cmd.Transport != "tailscaled" {
 		t.Fatalf("role/transport = %q/%q", cmd.Role, cmd.Transport)
 	}
-	if cmd.Config.GatewayListen != "127.0.0.1:15001" || len(cmd.Config.TSNet.Tags) != 2 || cmd.Config.TSNet.Dir != "from-file" || cmd.Config.TSNet.Hostname != "from-file-host" || cmd.Config.TSNet.AuthKey != "from-file-key" || cmd.Config.TSNet.ControlURL != "https://flag.example.test" || cmd.Config.Database != "postgres://from-file" || cmd.Config.Egress.PTRResolver != "192.0.2.53" {
+	if cmd.Config.GatewayListen != "127.0.0.1:15001" || len(cmd.Config.TSNet.Tags) != 2 || cmd.Config.TSNet.Dir != "from-file" || cmd.Config.TSNet.Hostname != "from-file-host" || cmd.Config.TSNet.AuthKey != "from-file-key" || cmd.Config.TSNet.ControlURL != "https://flag.example.test" || cmd.Config.Database != "postgres://from-file" || len(cmd.Config.Egress.PTRResolver) != 1 || cmd.Config.Egress.PTRResolver[0] != "192.0.2.53" {
 		t.Fatalf("flags did not override and retain configuration: %+v", cmd.Config)
 	}
 }
 
 func TestEgressPTRResolverUsesDocumentedConfiguration(t *testing.T) {
-	c := config{Egress: &egressConfig{Ranges: []string{"10.254.0.0/18"}, PTRResolver: "192.0.2.53"}}
-	resolver, configured, err := egressPTRResolver(c)
+	c := config{Egress: &egressConfig{Ranges: []string{"10.254.0.0/18"}, PTRResolver: ptrResolverList{"192.0.2.53"}}}
+	targets, configured, err := egressPTRResolver(c)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !configured || resolver != "192.0.2.53:53" {
-		t.Fatalf("PTR resolver = %q, configured = %v", resolver, configured)
+	if !configured || len(targets) != 1 || targets[0] != (domain.PTRTarget{Kind: domain.PTRTargetAddress, Value: "192.0.2.53:53"}) {
+		t.Fatalf("PTR resolver = %+v, configured = %v", targets, configured)
 	}
-	c.Egress.PTRResolver = "192.0.2.53:5353"
-	resolver, configured, err = egressPTRResolver(c)
-	if err != nil || !configured || resolver != "192.0.2.53:5353" {
-		t.Fatalf("PTR resolver with port = %q, configured = %v, err = %v", resolver, configured, err)
+	c.Egress.PTRResolver = ptrResolverList{"192.0.2.53:5353", "tag:dgw-dns", "auto", "2001:db8::53", "[2001:db8::54]:5353"}
+	targets, configured, err = egressPTRResolver(c)
+	want := []domain.PTRTarget{
+		{Kind: domain.PTRTargetAddress, Value: "192.0.2.53:5353"},
+		{Kind: domain.PTRTargetTag, Value: "tag:dgw-dns"},
+		{Kind: domain.PTRTargetAuto},
+		{Kind: domain.PTRTargetAddress, Value: "[2001:db8::53]:53"},
+		{Kind: domain.PTRTargetAddress, Value: "[2001:db8::54]:5353"},
+	}
+	if err != nil || !configured || len(targets) != len(want) {
+		t.Fatalf("PTR resolver list = %+v, configured = %v, err = %v", targets, configured, err)
+	}
+	for i := range want {
+		if targets[i] != want[i] {
+			t.Fatalf("PTR resolver %d = %+v, want %+v", i, targets[i], want[i])
+		}
 	}
 	gateways, err := egressGateways(c, "100.100.100.100:53")
 	if err != nil {
@@ -55,10 +67,37 @@ func TestEgressPTRResolverUsesDocumentedConfiguration(t *testing.T) {
 }
 
 func TestEgressPTRResolverRejectsNonIP(t *testing.T) {
-	for _, value := range []string{"resolver.example.test", "192.0.2.53:0", "192.0.2.53:invalid"} {
-		c := config{Egress: &egressConfig{Ranges: []string{"10.254.0.0/18"}, PTRResolver: value}}
+	for _, value := range []string{"resolver.example.test", "192.0.2.53:0", "192.0.2.53:invalid", "tag:", "tag:dgw.dns", "tag:1dns", "dgw-dns.tags", "AUTO", "fe80::1%eth0"} {
+		c := config{Egress: &egressConfig{Ranges: []string{"10.254.0.0/18"}, PTRResolver: ptrResolverList{value}}}
 		if _, _, err := egressPTRResolver(c); err == nil {
 			t.Fatalf("egress accepted invalid PTR resolver %q", value)
+		}
+	}
+}
+
+func TestParseCommandAcceptsPTRResolverStringOrList(t *testing.T) {
+	for _, test := range []struct {
+		json string
+		want []string
+		ok   bool
+	}{
+		{`"tag:dgw-dns"`, []string{"tag:dgw-dns"}, true},
+		{`["192.0.2.53", "tag:dgw-dns", "auto"]`, []string{"192.0.2.53", "tag:dgw-dns", "auto"}, true},
+		{`""`, nil, true},
+		{`[]`, nil, false},
+		{`[53]`, nil, false},
+		{`["not an ip"]`, nil, false},
+	} {
+		path := filepath.Join(t.TempDir(), "config.json")
+		if err := os.WriteFile(path, []byte(`{"egress":{"ranges":["10.254.0.0/18"],"ptr_resolver":`+test.json+`}}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cmd, err := parseCommand([]string{"egress", "-config", path})
+		if (err == nil) != test.ok {
+			t.Fatalf("ptr_resolver %s: err = %v, want ok = %v", test.json, err, test.ok)
+		}
+		if err == nil && strings.Join(cmd.Config.Egress.PTRResolver, ",") != strings.Join(test.want, ",") {
+			t.Fatalf("ptr_resolver %s = %q, want %q", test.json, cmd.Config.Egress.PTRResolver, test.want)
 		}
 	}
 }

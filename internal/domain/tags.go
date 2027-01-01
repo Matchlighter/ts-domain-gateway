@@ -8,6 +8,9 @@ import (
 type TaggedNode struct {
 	Address string
 	Tags    map[string]struct{}
+	// Online is the control plane's view, which can lag. This node itself is
+	// always online.
+	Online bool
 }
 
 // TaggedNodeSource supplies the current tailnet node inventory. It is kept

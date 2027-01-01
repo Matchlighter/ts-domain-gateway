@@ -70,7 +70,7 @@ func (i TSNetIdentity) TaggedNodes(ctx context.Context) ([]TaggedNode, error) {
 	}
 	nodes := make([]statusNode, 0, len(status.Peer)+1)
 	if status.Self != nil {
-		node := statusNode{TailscaleIPs: status.Self.TailscaleIPs}
+		node := statusNode{TailscaleIPs: status.Self.TailscaleIPs, Online: true}
 		if status.Self.Tags != nil {
 			node.Tags = status.Self.Tags.AsSlice()
 		}
@@ -78,7 +78,7 @@ func (i TSNetIdentity) TaggedNodes(ctx context.Context) ([]TaggedNode, error) {
 	}
 	for _, peer := range status.Peer {
 		if peer != nil {
-			node := statusNode{TailscaleIPs: peer.TailscaleIPs}
+			node := statusNode{TailscaleIPs: peer.TailscaleIPs, Online: peer.Online}
 			if peer.Tags != nil {
 				node.Tags = peer.Tags.AsSlice()
 			}
@@ -86,4 +86,10 @@ func (i TSNetIdentity) TaggedNodes(ctx context.Context) ([]TaggedNode, error) {
 		}
 	}
 	return taggedNodes(nodes), nil
+}
+
+// DNSConfig returns the DNS settings the control plane currently pushes to
+// this node.
+func (i TSNetIdentity) DNSConfig(ctx context.Context) (*tailcfg.DNSConfig, error) {
+	return i.Client.DNSConfig(ctx)
 }
