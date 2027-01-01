@@ -248,8 +248,11 @@ func TagMembers(nodes []TaggedNode, tag string) []string {
 
 // TailnetDNSResolvers picks the resolvers Tailscale would use for qname: the
 // resolvers of the longest matching split-DNS route, otherwise the global
-// resolvers, otherwise the fallback resolvers. Only plain IP resolvers are
-// returned; DoH and other URL forms cannot answer a raw UDP query.
+// resolvers, otherwise the fallback resolvers. "auto" assumes these are the
+// dgw DNS nodes. The fallback step matters: Headscale with override_local_dns
+// off, and Tailscale without "Override local DNS", send the global
+// nameservers as FallbackResolvers. Only plain IP resolvers are returned; DoH
+// and other URL forms cannot answer a raw UDP query.
 func TailnetDNSResolvers(config *tailcfg.DNSConfig, qname string) []string {
 	if config == nil {
 		return nil
