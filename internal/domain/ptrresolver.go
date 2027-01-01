@@ -17,8 +17,6 @@ import (
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
-	"tailscale.com/tailcfg"
-	"tailscale.com/types/dnstype"
 )
 
 // PTRTargetKind says how a ptr_resolver entry finds its DNS nodes.
@@ -104,9 +102,20 @@ type PTREndpoint struct {
 	Tailnet bool
 }
 
+// TailnetDNS is the DNS settings the overlay's control plane pushes to this
+// node. Resolver entries are as the control plane wrote them: an IP, ip:port
+// or a URL form such as DoH.
+type TailnetDNS struct {
+	Resolvers         []string
+	FallbackResolvers []string
+	// Routes maps DNS name suffixes to their split-DNS resolvers. An empty
+	// list means the names are answered inside the overlay client.
+	Routes map[string][]string
+}
+
 // DNSConfigSource reads the DNS settings the control plane pushed to this node.
 type DNSConfigSource interface {
-	DNSConfig(context.Context) (*tailcfg.DNSConfig, error)
+	DNSConfig(context.Context) (*TailnetDNS, error)
 }
 
 // PTREndpoints turns ptr_resolver entries into DNS servers. Tag and auto
@@ -126,7 +135,7 @@ type PTREndpoints struct {
 	nodes     []TaggedNode
 	nodesErr  error
 	dnsAt     time.Time
-	dnsConfig *tailcfg.DNSConfig
+	dnsConfig *TailnetDNS
 	dnsErr    error
 }
 
@@ -159,7 +168,7 @@ func (e *PTREndpoints) taggedNodes(ctx context.Context) ([]TaggedNode, error) {
 	return e.nodes, e.nodesErr
 }
 
-func (e *PTREndpoints) tailnetDNS(ctx context.Context) (*tailcfg.DNSConfig, error) {
+func (e *PTREndpoints) tailnetDNS(ctx context.Context) (*TailnetDNS, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	now := e.now()
@@ -253,7 +262,7 @@ func TagMembers(nodes []TaggedNode, tag string) []string {
 // off, and Tailscale without "Override local DNS", send the global
 // nameservers as FallbackResolvers. Only plain IP resolvers are returned; DoH
 // and other URL forms cannot answer a raw UDP query.
-func TailnetDNSResolvers(config *tailcfg.DNSConfig, qname string) []string {
+func TailnetDNSResolvers(config *TailnetDNS, qname string) []string {
 	if config == nil {
 		return nil
 	}
@@ -281,13 +290,10 @@ func TailnetDNSResolvers(config *tailcfg.DNSConfig, qname string) []string {
 	return resolverAddresses(config.FallbackResolvers)
 }
 
-func resolverAddresses(resolvers []*dnstype.Resolver) []string {
+func resolverAddresses(resolvers []string) []string {
 	var out []string
 	for _, resolver := range resolvers {
-		if resolver == nil {
-			continue
-		}
-		if address, ok := hostPortIP(resolver.Addr); ok {
+		if address, ok := hostPortIP(resolver); ok {
 			out = append(out, address)
 		}
 	}

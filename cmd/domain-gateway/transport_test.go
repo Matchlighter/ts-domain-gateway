@@ -5,15 +5,15 @@ import (
 	"testing"
 )
 
-func TestTailnetTransportKeepsSelectedTailscaledAdapter(t *testing.T) {
-	transport, err := openTailnetTransport(context.Background(), config{TailscaledSocket: t.TempDir() + "/missing.sock"}, "tailscaled", false)
+func TestOpenPlatformKeepsSelectedTailscaledAdapter(t *testing.T) {
+	overlay, err := openPlatform(context.Background(), config{TailscaledSocket: t.TempDir() + "/missing.sock"}, "tailscaled", "egress")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if transport.Server != nil || transport.Client != nil {
+	if overlay.Net.Userspace() {
 		t.Fatal("tailscaled selection constructed a tsnet fallback")
 	}
-	if transport.NodeConfigErr == nil {
+	if overlay.NodeConfigErr == nil {
 		t.Fatal("tailscaled selection unexpectedly reached a missing daemon")
 	}
 }

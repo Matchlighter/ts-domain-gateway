@@ -1,9 +1,11 @@
-package domain
+package tailscale
 
 import (
 	"context"
 	"encoding/json"
 	"net/netip"
+
+	"github.com/matchlighter/headscale-domain-proxies/internal/domain"
 
 	"tailscale.com/client/local"
 	"tailscale.com/tailcfg"
@@ -33,7 +35,7 @@ func (i TSNetIdentity) Capabilities(ctx context.Context, source, destination net
 	return encodeCapMap(response.CapMap)
 }
 
-func (i TSNetIdentity) IsGateway(ctx context.Context, source netip.Addr, gateways map[string]Gateway) (bool, error) {
+func (i TSNetIdentity) IsGateway(ctx context.Context, source netip.Addr, gateways map[string]domain.Gateway) (bool, error) {
 	response, err := i.Client.WhoIs(ctx, source.String())
 	if err != nil {
 		return false, err
@@ -46,24 +48,24 @@ func (i TSNetIdentity) IsGateway(ctx context.Context, source netip.Addr, gateway
 	return false, nil
 }
 
-func (i TSNetIdentity) NodeConfig(ctx context.Context) (NodeConfig, error) {
+func (i TSNetIdentity) NodeConfig(ctx context.Context) (domain.NodeConfig, error) {
 	status, err := i.Client.Status(ctx)
 	if err != nil {
-		return NodeConfig{}, err
+		return domain.NodeConfig{}, err
 	}
 	raw, err := encodeCapMap(status.Self.CapMap)
 	if err != nil {
-		return NodeConfig{}, err
+		return domain.NodeConfig{}, err
 	}
-	config, ok := ConfigFromNodeAttrs(raw)
+	config, ok := domain.ConfigFromNodeAttrs(raw)
 	if !ok {
-		return NodeConfig{}, context.DeadlineExceeded
+		return domain.NodeConfig{}, context.DeadlineExceeded
 	}
 	return config, nil
 }
 
 // TaggedNodes returns tsnet's current stable LocalClient status inventory.
-func (i TSNetIdentity) TaggedNodes(ctx context.Context) ([]TaggedNode, error) {
+func (i TSNetIdentity) TaggedNodes(ctx context.Context) ([]domain.TaggedNode, error) {
 	status, err := i.Client.Status(ctx)
 	if err != nil {
 		return nil, err
@@ -90,8 +92,12 @@ func (i TSNetIdentity) TaggedNodes(ctx context.Context) ([]TaggedNode, error) {
 
 // DNSConfig returns the DNS settings the control plane currently pushes to
 // this node.
-func (i TSNetIdentity) DNSConfig(ctx context.Context) (*tailcfg.DNSConfig, error) {
-	return i.Client.DNSConfig(ctx)
+func (i TSNetIdentity) DNSConfig(ctx context.Context) (*domain.TailnetDNS, error) {
+	config, err := i.Client.DNSConfig(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return convertDNS(config), nil
 }
 
 // NodeTags returns the tags of the tailnet node using source.

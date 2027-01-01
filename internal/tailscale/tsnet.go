@@ -1,4 +1,4 @@
-package main
+package tailscale
 
 import (
 	"context"
@@ -17,14 +17,14 @@ import (
 // any auth key it knows with every registration, and control may reject a stale
 // key even for a registered node. A persisted login is therefore tried without
 // the key, which is used only once control asks for a login.
-func openTSNet(ctx context.Context, c config) (*tsnet.Server, error) {
-	c.TSNet.AuthKey = takeAuthKey(c.TSNet.AuthKey)
+func openTSNet(ctx context.Context, c TSNetOptions) (*tsnet.Server, error) {
+	c.AuthKey = takeAuthKey(c.AuthKey)
 	server, err := newTSNet(c)
 	if err != nil {
 		return nil, err
 	}
-	if c.TSNet.AuthKey != "" {
-		persisted, err := hasPersistedLogin(c.TSNet.Dir)
+	if c.AuthKey != "" {
+		persisted, err := hasPersistedLogin(c.Dir)
 		if err != nil {
 			return nil, err
 		}
@@ -63,18 +63,18 @@ func takeAuthKey(configured string) string {
 	return configured
 }
 
-func newTSNet(c config) (*tsnet.Server, error) {
-	if c.TSNet.Dir == "" {
+func newTSNet(c TSNetOptions) (*tsnet.Server, error) {
+	if c.Dir == "" {
 		return nil, fmt.Errorf("tsnet.dir is required for userspace mode")
 	}
-	advertiseTags := c.TSNet.Tags
-	if c.TSNet.AuthKey != "" {
+	advertiseTags := c.Tags
+	if c.AuthKey != "" {
 		// Headscale (correctly) takes tags from a tagged preauth key and
 		// rejects a duplicate client-side request. This also prevents a local
 		// process setting tags beyond those granted by its enrollment key.
 		advertiseTags = nil
 	}
-	return &tsnet.Server{Dir: c.TSNet.Dir, Hostname: c.TSNet.Hostname, AuthKey: c.TSNet.AuthKey, ControlURL: c.TSNet.ControlURL, AdvertiseTags: advertiseTags}, nil
+	return &tsnet.Server{Dir: c.Dir, Hostname: c.Hostname, AuthKey: c.AuthKey, ControlURL: c.ControlURL, AdvertiseTags: advertiseTags}, nil
 }
 
 // hasPersistedLogin reports whether tsnet's state in dir holds a node key.

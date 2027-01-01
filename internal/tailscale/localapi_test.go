@@ -1,4 +1,4 @@
-package domain
+package tailscale
 
 import (
 	"bytes"
@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/netip"
 	"testing"
+
+	"github.com/matchlighter/headscale-domain-proxies/internal/domain"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -35,7 +37,7 @@ func TestLocalAPIWhoIsRequestShapes(t *testing.T) {
 	if caps, err := api.Capabilities(context.Background(), source, netip.MustParseAddr("10.0.0.1")); err != nil || caps == nil {
 		t.Fatalf("Capabilities() = %v, %v", caps, err)
 	}
-	if gateway, err := api.IsGateway(context.Background(), source, map[string]Gateway{"tag:egress": {}}); err != nil || !gateway {
+	if gateway, err := api.IsGateway(context.Background(), source, map[string]domain.Gateway{"tag:egress": {}}); err != nil || !gateway {
 		t.Fatalf("IsGateway() = %v, %v", gateway, err)
 	}
 }
@@ -48,7 +50,7 @@ func TestResolveTagsUsesCurrentTailnetNodeTags(t *testing.T) {
 		}
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewBufferString(status)), Header: make(http.Header)}, nil
 	})}}
-	addresses, tagged := ResolveTags(context.Background(), "prod.tags.", source)
+	addresses, tagged := domain.ResolveTags(context.Background(), "prod.tags.", source)
 	if !tagged || len(addresses) != 1 || addresses[0] != "100.64.0.2" {
 		t.Fatalf("initial tag resolution = %v, %v", addresses, tagged)
 	}
@@ -56,7 +58,7 @@ func TestResolveTagsUsesCurrentTailnetNodeTags(t *testing.T) {
 	// Status is consulted for each request, so control-plane tag changes do
 	// not require a second tagged_nodes configuration or a process restart.
 	status = `{"Peer":{"node":{"TailscaleIPs":["100.64.0.3"],"Tags":["tag:prod"]}}}`
-	addresses, tagged = ResolveTags(context.Background(), "prod.tags.", source)
+	addresses, tagged = domain.ResolveTags(context.Background(), "prod.tags.", source)
 	if !tagged || len(addresses) != 1 || addresses[0] != "100.64.0.3" {
 		t.Fatalf("refreshed tag resolution = %v, %v", addresses, tagged)
 	}

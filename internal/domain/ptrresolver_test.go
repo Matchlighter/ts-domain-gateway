@@ -12,8 +12,6 @@ import (
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
-	"tailscale.com/tailcfg"
-	"tailscale.com/types/dnstype"
 )
 
 // fakeDNS answers PTR queries on loopback. reply returns the name to answer
@@ -328,28 +326,22 @@ func TestPTREndpointsReportEmptyTag(t *testing.T) {
 }
 
 type fakeDNSConfig struct {
-	config *tailcfg.DNSConfig
+	config *TailnetDNS
 	calls  int
 }
 
-func (f *fakeDNSConfig) DNSConfig(context.Context) (*tailcfg.DNSConfig, error) {
+func (f *fakeDNSConfig) DNSConfig(context.Context) (*TailnetDNS, error) {
 	f.calls++
 	return f.config, nil
 }
 
-func resolvers(addrs ...string) []*dnstype.Resolver {
-	out := make([]*dnstype.Resolver, len(addrs))
-	for i, addr := range addrs {
-		out[i] = &dnstype.Resolver{Addr: addr}
-	}
-	return out
-}
+func resolvers(addrs ...string) []string { return addrs }
 
 func TestTailnetDNSResolversFollowsTailscaleSelection(t *testing.T) {
-	config := &tailcfg.DNSConfig{
+	config := &TailnetDNS{
 		Resolvers:         resolvers("100.64.0.1", "https://dns.example.test/dns-query", "100.64.0.2:5353"),
 		FallbackResolvers: resolvers("192.0.2.1"),
-		Routes: map[string][]*dnstype.Resolver{
+		Routes: map[string][]string{
 			"in-addr.arpa":            resolvers("192.0.2.9"),
 			"18.198.in-addr.arpa.":    resolvers("100.64.0.5"),
 			"64.100.in-addr.arpa.":    nil, // answered inside Tailscale
@@ -367,24 +359,24 @@ func TestTailnetDNSResolversFollowsTailscaleSelection(t *testing.T) {
 			t.Fatalf("TailnetDNSResolvers(%q) = %q, want %q", test.qname, got, test.want)
 		}
 	}
-	if got := strings.Join(TailnetDNSResolvers(&tailcfg.DNSConfig{FallbackResolvers: resolvers("192.0.2.1")}, "x."), ","); got != "192.0.2.1:53" {
+	if got := strings.Join(TailnetDNSResolvers(&TailnetDNS{FallbackResolvers: resolvers("192.0.2.1")}, "x."), ","); got != "192.0.2.1:53" {
 		t.Fatalf("fallback = %q", got)
 	}
 }
 
 func TestPTREndpointsAutoRereadsTailnetDNS(t *testing.T) {
 	clock := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
-	source := &fakeDNSConfig{config: &tailcfg.DNSConfig{Resolvers: resolvers("100.64.0.1")}}
+	source := &fakeDNSConfig{config: &TailnetDNS{Resolvers: resolvers("100.64.0.1")}}
 	e := &PTREndpoints{Targets: []PTRTarget{{Kind: PTRTargetAuto}}, DNS: source, Now: func() time.Time { return clock }}
 	if endpoints, err := e.Resolve(context.Background(), "7.0.18.198.in-addr.arpa."); err != nil || endpointAddresses(endpoints) != "100.64.0.1:53" || endpoints[0].Tailnet {
 		t.Fatalf("auto endpoints = %+v, %v", endpoints, err)
 	}
-	source.config = &tailcfg.DNSConfig{Resolvers: resolvers("100.64.0.2")}
+	source.config = &TailnetDNS{Resolvers: resolvers("100.64.0.2")}
 	clock = clock.Add(6 * time.Second)
 	if endpoints, _ := e.Resolve(context.Background(), "7.0.18.198.in-addr.arpa."); endpointAddresses(endpoints) != "100.64.0.2:53" {
 		t.Fatalf("auto did not pick up changed DNS settings: %+v", endpoints)
 	}
-	source.config = &tailcfg.DNSConfig{}
+	source.config = &TailnetDNS{}
 	clock = clock.Add(6 * time.Second)
 	if _, err := e.Resolve(context.Background(), "7.0.18.198.in-addr.arpa."); err == nil {
 		t.Fatal("auto with no resolvers gave no error")
