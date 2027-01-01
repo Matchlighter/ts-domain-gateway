@@ -186,7 +186,7 @@ type Syncer struct {
 	Peers func(context.Context) ([]string, error)
 	Tags  NodeTagSource
 	Dial  func(ctx context.Context, network, address string) (net.Conn, error)
-	// Interval between full pulls. Default 2m. Until the first successful
+	// Interval between full pulls. Default DefaultPullInterval. Until the first successful
 	// pull the node retries every 10s.
 	Interval time.Duration
 	Lease    time.Duration
@@ -230,6 +230,10 @@ func (y *Syncer) httpClient() *http.Client {
 	})
 	return y.client
 }
+
+// DefaultPullInterval is the time between full pulls. Pulls repair what
+// pushes missed, so they can be infrequent.
+const DefaultPullInterval = 15 * time.Minute
 
 // SyncPath is the HTTP path peers pull from.
 const SyncPath = "/v1/mappings"
@@ -284,7 +288,7 @@ func (y *Syncer) Serve(ctx context.Context, listener net.Listener) error {
 func (y *Syncer) Run(ctx context.Context) {
 	for {
 		_ = y.PullOnce(ctx)
-		wait := durationOr(y.Interval, 2*time.Minute)
+		wait := durationOr(y.Interval, DefaultPullInterval)
 		if !y.Store.Synced() {
 			wait = 10 * time.Second
 		}

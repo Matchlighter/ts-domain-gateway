@@ -409,3 +409,12 @@ func TestParseCommandValidatesSync(t *testing.T) {
 		}
 	}
 }
+
+func TestSyncPullIntervalDefaultsTo15Minutes(t *testing.T) {
+	if got := (syncConfig{}).interval(); got != 15*time.Minute {
+		t.Fatalf("default pull interval = %s", got)
+	}
+	if got := (syncConfig{PullInterval: "5m"}).interval(); got != 5*time.Minute {
+		t.Fatalf("configured pull interval = %s", got)
+	}
+}

@@ -128,7 +128,7 @@ They guys at Tailscale are _smart_ - they made a policy engine that is extensibl
   // "slice": { "index": 0, "count": 4 },
 
   // DNS role only. Share mappings with the other DNS nodes; see "Peer sync".
-  // "sync": { "peer_tag": "tag:dgw-dns", "port": 8053, "pull_interval": "2m" },
+  // "sync": { "peer_tag": "tag:dgw-dns", "port": 8053, "pull_interval": "15m" },
 
   // Fallback resolver for both roles: host[:port] (port defaults to 53), or
   // "system" for the host's non-Tailscale resolver. Precedence is
@@ -271,7 +271,7 @@ tools use it for their own fake IPs, which would clash on a client running one.
 #### Peer sync
 With `sync` configured, each DNS node serves its live mappings over HTTP on the
 tailnet (`tcp:8053` by default) and pulls every peer's full list on startup and
-every `pull_interval` (default 2m). A node then answers A and PTR for mappings
+every `pull_interval` (default 15m). A node then answers A and PTR for mappings
 its peers issued, and a peer that missed updates, is new or lost its disk
 catches up on its next pull.
 

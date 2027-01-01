@@ -89,7 +89,7 @@ func (c syncConfig) port() int {
 
 func (c syncConfig) interval() time.Duration {
 	if c.PullInterval == "" {
-		return 2 * time.Minute
+		return domain.DefaultPullInterval
 	}
 	interval, _ := time.ParseDuration(c.PullInterval)
 	return interval
