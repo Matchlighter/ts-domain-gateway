@@ -143,7 +143,8 @@ They guys at Tailscale are _smart_ - they made a policy engine that is extensibl
     // DNS nodes that egress asks to turn a synthetic IP back into its domain
     // (PTR). A string or a list; each entry is one of:
     //   "tag:<name>"  every tailnet node with this tag, read live (recommended)
-    //   "auto"        the resolvers in the tailnet's DNS settings, read live
+    //   "auto"        the tailnet's DNS servers, read live; use it when those
+    //                 are the dgw DNS nodes, to avoid listing them twice
     //   "ip[:port]"   a fixed address; the port defaults to 53
     // All are asked at once; see "PTR lookup" below. Backend DNS follows
     // capability, NodeAttr, and upstream_resolver precedence above.
@@ -195,10 +196,13 @@ a synthetic IP stands for.
   node at startup, egress logs it and keeps running. Egress must be allowed to
   reach the tagged nodes on `udp:53` (see the policy above). `tag:` takes one
   tag, not the `.tags` expression syntax.
-- `auto` re-reads the tailnet's DNS settings every few seconds and picks the
-  resolvers Tailscale itself would use for the reverse name: a matching split-DNS
-  route first, then the global resolvers, then the fallback resolvers. DoH and
-  other URL resolvers are skipped.
+- `auto` is a shortcut for when the tailnet's DNS servers are the dgw DNS
+  nodes, so the list is not typed twice. It re-reads the DNS settings every few
+  seconds and uses the servers Tailscale itself would send the reverse query to:
+  a matching split-DNS route first, then the global nameservers. Headscale with
+  `override_local_dns: false` (and Tailscale without "Override local DNS")
+  sends the global nameservers as fallback resolvers, so those are used when
+  there are no others. DoH and other URL resolvers are skipped.
 - Unset, tsnet mode uses the tailnet's advertised resolvers as read once at
   startup, and tailscaled mode uses the host's resolver. This is not recommended
   for several DNS nodes: the startup snapshot goes stale, and it may include
