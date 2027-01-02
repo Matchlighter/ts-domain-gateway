@@ -131,7 +131,8 @@ refused as too large to slice.
 **Per-identity (draft).** With `per_identity` on, every client node gets its
 own copy of the whole table: node 1 still allocates only from its column, but
 the same address can mean a different name for each client. Peers must agree
-on the setting. See "Per-identity assignments" in the README.
+on the setting, and only an egress routing the queried address may ask on a
+client's behalf. See "Per-identity assignments" in the README.
 
 **Inside a slice** a node starts at a hash of the name and probes forward to
 the next free address, so freed addresses are not handed out first. The

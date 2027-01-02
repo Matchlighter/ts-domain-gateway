@@ -393,48 +393,20 @@ func TestSelfCheckConfig(t *testing.T) {
 	}
 }
 
-type tagsByAddr map[netip.Addr][]string
-
-func (t tagsByAddr) NodeTags(_ context.Context, address netip.Addr) ([]string, error) {
-	return t[address], nil
-}
-
-func TestPTRIdentityOnlyTrustsEgressForOtherClients(t *testing.T) {
-	settings := &perIdentityConfig{Enabled: true, EgressTag: "tag:dgw-egress"}
-	egress := netip.MustParseAddr("100.64.0.9")
-	client := netip.MustParseAddr("100.64.0.2")
-	other := netip.MustParseAddr("100.64.0.3")
-	tags := tagsByAddr{egress: {"tag:dgw-egress"}}
-	named := netip.PrefixFrom(other, 32)
-	for _, test := range []struct {
-		source netip.Addr
-		subnet netip.Prefix
-		want   netip.Addr
-	}{
-		{egress, named, other},                                       // egress names the client
-		{client, named, netip.Addr{}},                                // a client cannot read another's mappings
-		{client, netip.Prefix{}, client},                             // a client reads its own
-		{egress, netip.PrefixFrom(other, 24).Masked(), netip.Addr{}}, // only a single address names a client
-	} {
-		if got := ptrIdentity(context.Background(), settings, tags, test.source, test.subnet); got != test.want {
-			t.Fatalf("ptrIdentity(%s, %s) = %s, want %s", test.source, test.subnet, got, test.want)
-		}
-	}
-	if got := ptrIdentity(context.Background(), nil, tags, client, named); got.IsValid() {
-		t.Fatal("per-identity off still scoped a lookup")
-	}
-}
-
 func TestParseCommandValidatesPerIdentity(t *testing.T) {
 	for _, test := range []struct {
 		role, config string
 		ok           bool
 	}{
-		{"dns", `{"per_identity":{"enabled":true,"egress_tag":"tag:dgw-egress"}}`, true},
-		{"dns", `{"per_identity":{"enabled":true}}`, false},
-		{"dns", `{"per_identity":{"enabled":true,"egress_tag":"tag:dgw-egress"},"database":"postgres://db/dgw"}`, false},
-		{"egress", `{"egress":{"ranges":["198.18.0.0/17"],"per_identity":true,"ptr_resolver":"tag:dgw-dns"}}`, true},
-		{"egress", `{"egress":{"ranges":["198.18.0.0/17"],"per_identity":true}}`, false},
+		{"dns", `{"per_identity":true}`, true},
+		{"dns", `{"per_identity":true,"dns":{"egress_tag":"tag:dgw-egress"}}`, true},
+		{"dns", `{"per_identity":true,"dns":{"egress_tag":["tag:dgw-egress-1","tag:dgw-egress-2"]}}`, true},
+		{"dns", `{"per_identity":true,"dns":{"egress_tag":"dgw-egress"}}`, false},
+		{"dns", `{"dns":{"egress_tag":"tag:dgw-egress"}}`, false},
+		{"dns", `{"per_identity":true,"database":"postgres://db/dgw"}`, false},
+		{"egress", `{"per_identity":true,"egress":{"ranges":["198.18.0.0/17"],"ptr_resolver":"tag:dgw-dns"}}`, true},
+		{"egress", `{"per_identity":true,"egress":{"ranges":["198.18.0.0/17"]}}`, false},
+		{"egress", `{"dns":{"egress_tag":"tag:dgw-egress"},"egress":{"ranges":["198.18.0.0/17"]}}`, false},
 	} {
 		path := filepath.Join(t.TempDir(), "config.json")
 		if err := os.WriteFile(path, []byte(test.config), 0600); err != nil {

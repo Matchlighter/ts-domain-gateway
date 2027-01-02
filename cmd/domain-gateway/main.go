@@ -24,19 +24,22 @@ import (
 )
 
 type config struct {
-	Listen                    string             `json:"dns_listen"`
-	GatewayListen             string             `json:"gateway_listen"`
-	TailscaledSocket          string             `json:"tailscaled_socket"`
-	Database                  string             `json:"database"`
-	AllocationLease           string             `json:"allocation_lease"`
-	MaxNamesPerClient         int                `json:"max_names_per_client"`
-	UpstreamResolver          string             `json:"upstream_resolver"`
-	UpstreamResolverInterface string             `json:"upstream_resolver_interface"`
-	Egress                    *egressConfig      `json:"egress"`
-	Slice                     *domain.Slice      `json:"slice"`
-	Sync                      *syncConfig        `json:"sync"`
-	PerIdentity               *perIdentityConfig `json:"per_identity"`
-	TSNet                     tsnetConfig        `json:"tsnet"`
+	Listen                    string        `json:"dns_listen"`
+	GatewayListen             string        `json:"gateway_listen"`
+	TailscaledSocket          string        `json:"tailscaled_socket"`
+	Database                  string        `json:"database"`
+	AllocationLease           string        `json:"allocation_lease"`
+	MaxNamesPerClient         int           `json:"max_names_per_client"`
+	UpstreamResolver          string        `json:"upstream_resolver"`
+	UpstreamResolverInterface string        `json:"upstream_resolver_interface"`
+	Egress                    *egressConfig `json:"egress"`
+	Slice                     *domain.Slice `json:"slice"`
+	Sync                      *syncConfig   `json:"sync"`
+	// PerIdentity turns on per-identity assignments, on DNS and egress
+	// nodes alike.
+	PerIdentity bool         `json:"per_identity"`
+	DNS         *dnsSettings `json:"dns"`
+	TSNet       tsnetConfig  `json:"tsnet"`
 }
 
 // egressConfig is the local startup authority for one egress instance. Its
@@ -46,9 +49,6 @@ type egressConfig struct {
 	PTRResolver          ptrResolverList  `json:"ptr_resolver"`
 	PTRResolverInterface string           `json:"ptr_resolver_interface"`
 	SelfCheck            *selfCheckConfig `json:"self_check"`
-	// PerIdentity sends each client's address with PTR queries, for DNS
-	// nodes with per_identity enabled.
-	PerIdentity bool `json:"per_identity"`
 }
 
 // selfCheckConfig tunes the tsnet egress self-check, which withdraws the
@@ -94,17 +94,41 @@ func (l *ptrResolverList) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// perIdentityConfig turns on per-identity assignments for the DNS role: each
-// client identity (its tailnet address) gets its own address space.
-type perIdentityConfig struct {
-	Enabled bool `json:"enabled"`
-	// EgressTag is the tag egress nodes carry. Only they may name another
-	// client in a PTR query (EDNS Client Subnet); other clients can only
-	// look up their own mappings.
-	EgressTag string `json:"egress_tag"`
+// tagList is one tag or a list of them.
+type tagList []string
+
+func (l *tagList) UnmarshalJSON(data []byte) error {
+	var one string
+	if err := json.Unmarshal(data, &one); err == nil {
+		*l = nil
+		if one != "" {
+			*l = tagList{one}
+		}
+		return nil
+	}
+	var many []string
+	if err := json.Unmarshal(data, &many); err != nil {
+		return fmt.Errorf("dns.egress_tag must be a tag or a list of tags")
+	}
+	*l = many
+	return nil
 }
 
-func (c *perIdentityConfig) on() bool { return c != nil && c.Enabled }
+// dnsSettings holds DNS-role settings that have no older top-level key.
+type dnsSettings struct {
+	// EgressTag, a tag or a list of them, overrides how a per-identity DNS
+	// node recognizes egress: a node carrying one of these tags may name
+	// another client in a PTR query. By default any node that is the primary
+	// router for the queried address may.
+	EgressTag tagList `json:"egress_tag"`
+}
+
+func (c *dnsSettings) egressTags() []string {
+	if c == nil {
+		return nil
+	}
+	return c.EgressTag
+}
 
 // syncConfig enables peer sync between DNS nodes. Each node serves its
 // mappings on port to nodes carrying peer_tag, and pulls theirs.
@@ -279,16 +303,21 @@ func parseCommand(args []string) (command, error) {
 			return command{}, fmt.Errorf("sync is for DNS nodes with their own sqlite:// database, not a shared PostgreSQL one")
 		}
 	}
-	if c.PerIdentity.on() {
+	if c.DNS != nil {
 		if args[0] != "dns" {
-			return command{}, fmt.Errorf("per_identity is for the dns role; egress uses egress.per_identity")
+			return command{}, fmt.Errorf("dns settings are only valid for the dns role")
 		}
-		if target, err := domain.ParsePTRTarget(c.PerIdentity.EgressTag); err != nil || target.Kind != domain.PTRTargetTag {
-			return command{}, fmt.Errorf("per_identity.egress_tag must be tag:<name>")
+		if len(c.DNS.EgressTag) > 0 && !c.PerIdentity {
+			return command{}, fmt.Errorf("dns.egress_tag is only used with per_identity")
 		}
-		if strings.HasPrefix(c.Database, "postgres:") {
-			return command{}, fmt.Errorf("per_identity needs a sqlite:// database or none, not PostgreSQL")
+		for _, tag := range c.DNS.EgressTag {
+			if target, err := domain.ParsePTRTarget(tag); err != nil || target.Kind != domain.PTRTargetTag {
+				return command{}, fmt.Errorf("dns.egress_tag entries must be tag:<name>, got %q", tag)
+			}
 		}
+	}
+	if c.PerIdentity && args[0] == "dns" && strings.HasPrefix(c.Database, "postgres:") {
+		return command{}, fmt.Errorf("per_identity needs a sqlite:// database or none, not PostgreSQL")
 	}
 	if *bootstrap && c.Sync == nil {
 		return command{}, fmt.Errorf("-bootstrap is only meaningful for the dns role with sync configured")
@@ -311,8 +340,8 @@ func parseCommand(args []string) (command, error) {
 		if _, _, err := egressPTRResolver(c); err != nil {
 			return command{}, err
 		}
-		if c.Egress.PerIdentity && len(c.Egress.PTRResolver) == 0 {
-			return command{}, fmt.Errorf("egress.per_identity needs egress.ptr_resolver, so client addresses go only to dgw DNS nodes")
+		if c.PerIdentity && len(c.Egress.PTRResolver) == 0 {
+			return command{}, fmt.Errorf("per_identity on egress needs egress.ptr_resolver, so client addresses go only to dgw DNS nodes")
 		}
 		if check := c.Egress.SelfCheck; check != nil && check.Interval != "" {
 			if interval, err := time.ParseDuration(check.Interval); err != nil || interval <= 0 {
@@ -563,9 +592,9 @@ func runEgress(ctx context.Context, c config, transport string) {
 		endpoints := &domain.PTREndpoints{Targets: targets, Nodes: overlay.Inventory, DNS: overlay.DNS}
 		logEmptyPTRTargets(ctx, endpoints)
 		resolver := newPTRResolver(endpoints.Resolve, ptrDial)
-		resolver.SendClient = c.Egress.PerIdentity
+		resolver.SendClient = c.PerIdentity
 		ptrLookup = resolver.Lookup
-		if c.Egress.PerIdentity {
+		if c.PerIdentity {
 			ptrLookupFrom = resolver.LookupFrom
 		}
 	case overlay.Net.Userspace():
@@ -642,15 +671,21 @@ func runDNS(ctx context.Context, c config, transport string, bootstrap bool) {
 		log.Fatal(err)
 	}
 	defer closeStore()
+	if sliceStore, ok := store.(*domain.SliceStore); ok {
+		sliceStore.SetPerIdentity(c.PerIdentity)
+	}
 	if c.Sync != nil {
 		sliceStore := store.(*domain.SliceStore)
-		sliceStore.SetPerIdentity(c.PerIdentity.on())
 		syncer := startSync(ctx, c, tailnet, sliceStore, lease, bootstrap)
 		store = &domain.Replicator{Store: sliceStore, Syncer: syncer}
 	}
-	s := &domain.Service{Identity: tailnet.Identity, Gateways: map[string]domain.Gateway{}, Allocations: alloc, Lifecycle: &domain.AllocationLifecycle{Allocator: alloc, Store: store, Lease: lease}, NameLimit: nameLimit(c), PerIdentity: c.PerIdentity.on()}
-	ptrClient := func(ctx context.Context, source netip.Addr, question dnsudp.Question) netip.Addr {
-		return ptrIdentity(ctx, c.PerIdentity, tailnet.Tags, source, question.ClientSubnet)
+	s := &domain.Service{Identity: tailnet.Identity, Gateways: map[string]domain.Gateway{}, Allocations: alloc, Lifecycle: &domain.AllocationLifecycle{Allocator: alloc, Store: store, Lease: lease}, NameLimit: nameLimit(c), PerIdentity: c.PerIdentity}
+	trust := domain.ClientSubnetTrust{Routes: tailnet.Routes, Tags: tailnet.Tags, EgressTags: c.DNS.egressTags()}
+	ptrClient := func(ctx context.Context, source, queried netip.Addr, question dnsudp.Question) netip.Addr {
+		if !c.PerIdentity {
+			return netip.Addr{}
+		}
+		return trust.PTRClient(ctx, source, queried, question.ClientSubnet)
 	}
 	conn, err := tailnet.Net.ListenPacket("udp", dnsListenAddress(c.Listen, tailnet.Net.SelfAddr()))
 	if err != nil {
@@ -664,7 +699,7 @@ func runDNS(ctx context.Context, c config, transport string, bootstrap bool) {
 		Decide: func(ctx context.Context, source netip.Addr, question dnsudp.Question) dnsudp.Decision {
 			if question.Type == dnsudp.TypePTR {
 				if synthetic, reverse := dnsudp.ReverseIPv4(question.Name); reverse {
-					if mapping, found := s.PTRMappingFor(ctx, ptrClient(ctx, source, question), synthetic); found {
+					if mapping, found := s.PTRMappingFor(ctx, ptrClient(ctx, source, synthetic, question), synthetic); found {
 						return dnsudp.Decision{Outcome: dnsudp.PTR, PTRName: mapping.Domain}
 					}
 					return dnsudp.Decision{Outcome: dnsudp.PTR}
@@ -751,29 +786,6 @@ func startSync(ctx context.Context, c config, tailnet platform.Platform, store *
 	}()
 	go syncer.Run(ctx)
 	return syncer
-}
-
-// ptrIdentity picks whose mappings a per-identity PTR query reads: the client
-// named by EDNS Client Subnet when the asker is an egress, otherwise the
-// asker itself. Without per-identity it returns an invalid address.
-func ptrIdentity(ctx context.Context, settings *perIdentityConfig, tags domain.NodeTagSource, source netip.Addr, subnet netip.Prefix) netip.Addr {
-	if !settings.on() {
-		return netip.Addr{}
-	}
-	if subnet.IsValid() {
-		if subnet.Bits() == subnet.Addr().BitLen() && tags != nil {
-			if sourceTags, err := tags.NodeTags(ctx, source); err == nil {
-				for _, tag := range sourceTags {
-					if tag == settings.EgressTag {
-						return subnet.Addr()
-					}
-				}
-			}
-		}
-		// Only an egress may name another client.
-		return netip.Addr{}
-	}
-	return source
 }
 
 func dnsListenAddress(configured string, ip netip.Addr) string {

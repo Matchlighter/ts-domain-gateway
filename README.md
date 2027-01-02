@@ -255,19 +255,34 @@ each client node, so 198.18.0.5 can be `app.example.com` for one node and
 `db.example.com` for another. Each client gets its own copy of the slice, and
 the name cap and retention apply per client.
 
+One switch, set in both the DNS and the egress config:
+
 ```jsonc
-// DNS role
-"per_identity": { "enabled": true, "egress_tag": "tag:dgw-egress-1" }
-// egress role (needs ptr_resolver)
-"egress": { "per_identity": true, "ptr_resolver": "tag:dgw-dns" }
+"per_identity": true
+// egress also needs an explicit ptr_resolver, so client addresses go only
+// to dgw DNS nodes:
+"egress": { "ptr_resolver": "tag:dgw-dns" }
 ```
 
 An identity is the client node's tailnet address, not its user. Egress sends the
-client address with each PTR query as EDNS Client Subnet. A DNS node honors that
-address only from a node carrying `egress_tag`; from any other node it answers
-for the asker's own address, so a client cannot read another client's
-mappings. Peers must agree on the setting: a sync dump with a different
-`per_identity` counts as a conflict. Postgres is not supported.
+client address with each PTR query as EDNS Client Subnet (ECS).
+
+A DNS node honors ECS only from an egress for the queried address: a node that
+is the primary router for a route containing it, as the tailnet reports. That
+needs no configuration and follows subnet-router failover. Exit nodes
+(default routes) do not count. From any other node, a query with ECS gets no
+name back and a query without ECS is answered for the asker's own address, so a
+client cannot read another client's lookups.
+
+If the synthetic routes are advertised by something other than dgw egress,
+override the check with tags (DNS role only):
+
+```jsonc
+"dns": { "egress_tag": "tag:dgw-egress-1" }   // or a list of tags
+```
+
+Peers must agree on the setting: a sync dump with a different `per_identity`
+counts as a conflict. Postgres is not supported.
 
 Open questions: identity by node or by user; ECS versus a label in the PTR
 name; whether the name cap should stay per client.
