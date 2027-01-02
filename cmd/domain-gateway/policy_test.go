@@ -71,12 +71,15 @@ func TestReadmePolicyDomainGrantUsesIPPortPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	prefixes := []netip.Prefix{netip.MustParsePrefix("10.254.0.0/18")}
+	// The README grant names its gateway; DNS would learn the gateway's
+	// ranges from its routes.
+	discovered := domain.GatewayRanges{"tag:dgw-egress-1": prefixes}
 	for _, grant := range policy.Grants {
 		raw, ok := grant.App[domain.Capability]
 		if !ok {
 			continue
 		}
-		parsed := domain.Parse(map[string]json.RawMessage{domain.Capability: raw})
+		parsed := domain.ResolveGrants(domain.Parse(map[string]json.RawMessage{domain.Capability: raw}), discovered)
 		if !domain.Authorize(parsed, prefixes, "example.org", "tcp", 443) {
 			t.Fatal("README ip entry did not authorize its TCP port")
 		}
@@ -86,4 +89,32 @@ func TestReadmePolicyDomainGrantUsesIPPortPolicy(t *testing.T) {
 		return
 	}
 	t.Fatal("README policy has no domain gateway grant")
+}
+
+// DNS learns gateway ranges from routes it may reach, so the README policy
+// must grant the DNS tag the synthetic range.
+func TestReadmePolicyLetsDNSSeeGatewayRoutes(t *testing.T) {
+	standard, err := hujson.Standardize(readReadmePolicy(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var policy struct {
+		Grants []struct {
+			Src []string `json:"src"`
+			Dst []string `json:"dst"`
+		}
+	}
+	if err := json.Unmarshal(standard, &policy); err != nil {
+		t.Fatal(err)
+	}
+	for _, grant := range policy.Grants {
+		if len(grant.Src) == 1 && grant.Src[0] == "tag:dgw-dns" {
+			for _, dst := range grant.Dst {
+				if dst == "10.254.0.0/18" {
+					return
+				}
+			}
+		}
+	}
+	t.Fatal("README policy has no grant from tag:dgw-dns to the synthetic range")
 }

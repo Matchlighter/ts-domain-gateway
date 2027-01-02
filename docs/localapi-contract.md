@@ -17,9 +17,10 @@ tailscaled releases return destination-scoped peer capabilities when available.
 The expected JSON object contains `CapMap`, whose value for
 `matchlighter.net/domain-gateway` is an array of arbitrary JSON values.
 The service preserves the outer payload until the application schema parser
-validates it. A payload must be exactly:
+validates it. A payload names its gateway, or lists its ranges:
 
 ```json
+{"gateway":"tag:dgw-egress-1","resources":[{"domain":"example.com","ip":["tcp:443"]}]}
 {"range":["10.254.0.0/18"],"resources":[{"domain":"example.com","ip":["tcp:443"]}]}
 ```
 
@@ -35,12 +36,15 @@ label below the suffix, while `**.example.com` matches one or more labels at
 any depth below it. Neither wildcard matches the bare apex `example.com`;
 malformed wildcard patterns grant no access.
 
-Every capability-level `range` is required and is an array of non-overlapping,
-canonical IPv4 CIDRs. It is the synthetic pool for DNS allocation and must
-exactly equal the local egress assignment that the egress instance advertises.
-DNS does not discover or configure routes. Invalid,
-missing, or conflicting ranges from matching capability entries grant no
-synthetic DNS answer.
+A capability names its gateway with `gateway` (the egress's tag) or lists
+`range`, an array of non-overlapping, canonical IPv4 CIDRs; with both, `range`
+wins. A `range` must exactly equal the local egress assignment that the
+egress instance advertises. For a `gateway`, DNS allocates from the routes
+that tag's nodes are primary for, read from Tailnet status (it keeps a tag's
+last-seen routes), and egress accepts the flow when it carries that tag. DNS
+only sees routes that policy lets it reach. Invalid, missing, or conflicting
+ranges from matching capability entries, or a gateway whose routes DNS has
+never seen, grant no synthetic DNS answer.
 
 The Go runtime does not cache authorization capabilities: every DNS decision
 and every new gateway flow obtains the source's current compiled CapMap from
