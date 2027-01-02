@@ -38,8 +38,18 @@ func (s *Service) ServeTSNetGateway(ctx context.Context, server *tsnet.Server) e
 	})
 	// Install the receiver before publishing the routes. Otherwise the control
 	// plane can send a newly-routed SYN during startup while no fallback owns it.
-	if _, err := client.EditPrefs(ctx, &ipn.MaskedPrefs{Prefs: ipn.Prefs{AdvertiseRoutes: routes}, AdvertiseRoutesSet: true}); err != nil {
+	advertise := func(ctx context.Context, routes []netip.Prefix) error {
+		_, err := client.EditPrefs(ctx, &ipn.MaskedPrefs{Prefs: ipn.Prefs{AdvertiseRoutes: routes}, AdvertiseRoutesSet: true})
 		return err
+	}
+	if err := advertise(ctx, routes); err != nil {
+		return err
+	}
+	if s.SelfCheck != nil {
+		check := *s.SelfCheck
+		check.Withdraw = func(ctx context.Context) error { return advertise(ctx, []netip.Prefix{}) }
+		check.Restore = func(ctx context.Context) error { return advertise(ctx, routes) }
+		go check.Run(ctx)
 	}
 	<-ctx.Done()
 	return ctx.Err()

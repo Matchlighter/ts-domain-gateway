@@ -240,6 +240,12 @@ type Service struct {
 	Denied         atomic.Uint64
 	Lease          time.Duration
 	Now            func() time.Time
+	// BackendDial connects to a backend; nil uses the host network. Tests
+	// replace it.
+	BackendDial func(context.Context, string, string) (net.Conn, error)
+	// SelfCheck, when set, withdraws a tsnet egress's routes while it cannot
+	// serve and restores them once it can.
+	SelfCheck *SelfCheck
 	// NameLimit caps how many live names one client may create. A wildcard
 	// grant would otherwise let a client create endless names.
 	NameLimit *NameLimit
