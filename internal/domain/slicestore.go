@@ -148,6 +148,25 @@ type SliceStore struct {
 	conflict string
 	// waiters are woken when a mapping for their name arrives from a peer.
 	waiters map[string][]chan struct{}
+	// lease is the retention used for write pacing.
+	lease time.Duration
+	// reuseHorizon: an expired address may be reused only if it expired
+	// before this time. With peers, it advances only when a pull round
+	// reached every known peer, so an isolated node never reuses addresses.
+	// Without peers it is always now.
+	reuseHorizon time.Time
+}
+
+// DefaultRetention is how long a mapping lives without being queried.
+const DefaultRetention = 30 * 24 * time.Hour
+
+// lastSeenWriteInterval paces last_seen writes: at most hourly, and often
+// enough for short leases.
+func lastSeenWriteInterval(lease time.Duration) time.Duration {
+	if lease <= 0 {
+		return time.Hour
+	}
+	return min(time.Hour, lease/4)
 }
 
 // ErrNotSynced is returned by Allocate while a node with an empty database
@@ -157,7 +176,8 @@ var ErrNotSynced = errors.New("waiting for the first pull from a DNS peer before
 // SliceStoreOptions configures OpenSliceStore.
 type SliceStoreOptions struct {
 	Slice Slice
-	// Lease is used only to migrate rows from the previous schema.
+	// Lease is the retention: how long a mapping lives unseen. It also sets
+	// the last_seen write pacing and migrates rows from the old schema.
 	Lease time.Duration
 	Logf  func(string, ...any)
 	Now   func() time.Time
@@ -191,6 +211,7 @@ func OpenSliceStore(ctx context.Context, databaseURL string, options SliceStoreO
 		ranges:  map[netip.Prefix]time.Time{},
 		refused: map[string]time.Time{},
 		warned:  map[netip.Prefix]time.Time{},
+		lease:   options.Lease,
 	}
 	if store.logf == nil {
 		store.logf = log.Printf
@@ -292,11 +313,77 @@ func (s *SliceStore) markInitialized(ctx context.Context) error {
 }
 
 // RequireSync makes an empty database wait for MarkSynced before allocating.
-// It is used whenever peers are configured.
+// It is used whenever peers are configured. It also stops reuse of expired
+// addresses until SetReuseHorizon allows it.
 func (s *SliceStore) RequireSync() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.syncRequired = true
+}
+
+// reusableLocked reports whether an address held by record may be issued
+// again: the mapping is past retention and, with peers, expired before the
+// last pull round that reached every known peer.
+func (s *SliceStore) reusableLocked(record *sliceRecord, now time.Time, lease time.Duration) bool {
+	if live(record, now, lease) {
+		return false
+	}
+	if !s.syncRequired {
+		return true
+	}
+	return record.lastSeen.Add(lease).Before(s.reuseHorizon)
+}
+
+// SetReuseHorizon allows reuse of addresses that expired before t. The
+// syncer calls it with the start time of a pull round that reached every
+// known peer, so no peer can still hold a newer last_seen.
+func (s *SliceStore) SetReuseHorizon(t time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if t.After(s.reuseHorizon) {
+		s.reuseHorizon = t
+	}
+}
+
+// Prune deletes mappings that may be reused, from memory and disk.
+func (s *SliceStore) Prune(ctx context.Context, now time.Time, lease time.Duration) (int, error) {
+	s.mu.Lock()
+	var gone []netip.Addr
+	for ip, record := range s.byIP {
+		if s.reusableLocked(record, now, lease) {
+			gone = append(gone, ip)
+		}
+	}
+	s.mu.Unlock()
+	if len(gone) == 0 {
+		return 0, nil
+	}
+	if s.db != nil {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return 0, err
+		}
+		defer tx.Rollback()
+		for _, ip := range gone {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM dgw_mappings WHERE ip = ? AND last_seen < ?`, ip.String(), now.Add(-lease).UnixNano()); err != nil {
+				return 0, err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return 0, err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pruned := 0
+	for _, ip := range gone {
+		if record, ok := s.byIP[ip]; ok && s.reusableLocked(record, now, lease) {
+			s.removeKeyLocked(sliceKey(record.gateway, record.domain), ip)
+			delete(s.byIP, ip)
+			pruned++
+		}
+	}
+	return pruned, nil
 }
 
 // MarkSynced records that this node completed a pull from a peer, or was
@@ -494,7 +581,7 @@ func (s *SliceStore) touch(ctx context.Context, ip netip.Addr, now time.Time) {
 		record.lastSeen = now
 		s.noteRangesLocked(record.prefixes, now)
 	}
-	due := s.db != nil && record.lastSeen.Sub(record.persisted) >= renewalDebounce
+	due := s.db != nil && record.lastSeen.Sub(record.persisted) >= lastSeenWriteInterval(s.lease)
 	seen := record.lastSeen
 	s.mu.Unlock()
 	if !due {
@@ -638,7 +725,7 @@ func (s *SliceStore) probeLocked(rangePrefix, slice netip.Prefix, domain string,
 		if !ok || ip == rangePrefix.Addr() {
 			continue
 		}
-		if record, taken := s.byIP[ip]; taken && live(record, now, lease) {
+		if record, taken := s.byIP[ip]; taken && !s.reusableLocked(record, now, lease) {
 			continue
 		}
 		return ip, true

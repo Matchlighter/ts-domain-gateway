@@ -219,3 +219,23 @@ func ednsQuery(t *testing.T, typeCode dnsmessage.Type) []byte {
 	}
 	return packed
 }
+
+func TestSyntheticAnswersUseShortTTL(t *testing.T) {
+	server := Server{Decide: func(_ context.Context, _ netip.Addr, question Question) Decision {
+		if question.Type == TypePTR {
+			return Decision{Outcome: PTR, PTRName: "app.example.com"}
+		}
+		return Decision{Outcome: Address, Address: netip.MustParseAddr("198.18.0.7")}
+	}}
+	source := &net.UDPAddr{IP: net.ParseIP("100.64.0.2"), Port: 53}
+	for _, typeCode := range []uint16{TypeA, TypePTR} {
+		response, _ := server.Respond(context.Background(), query("x.example", typeCode), source)
+		var message dnsmessage.Message
+		if err := message.Unpack(response); err != nil || len(message.Answers) != 1 {
+			t.Fatalf("type %d: %v, %d answers", typeCode, err, len(message.Answers))
+		}
+		if ttl := message.Answers[0].Header.TTL; ttl != 60 {
+			t.Fatalf("type %d TTL = %d, want 60", typeCode, ttl)
+		}
+	}
+}

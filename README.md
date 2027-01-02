@@ -120,17 +120,27 @@ They guys at Tailscale are _smart_ - they made a policy engine that is extensibl
     // "listen": "",
 
     // Allocation storage, created automatically. SQLite (or no database, for
-    // memory only) is this DNS node's own state; see "Slices". A PostgreSQL
-    // URL is instead shared by every DNS replica.
+    // memory only) is this DNS node's own state; see
+    // docs/high-availability.md. A PostgreSQL URL is instead shared by every
+    // DNS replica.
     // "database": "postgres://domain_gateway:secret@db.example:5432/domain_gateway?sslmode=require",
     "database": "sqlite://./dgw.db",
 
-    // This node's share of every synthetic range; see "Slices". Omit for a
-    // single DNS node. -slice-index N overrides index, so DNS nodes can share
-    // one config file.
+    // How long a mapping lives without being queried (default 720h, 30
+    // days). A and PTR queries both count; synthetic answers use a 60s TTL.
+    // "allocation_lease": "720h",
+
+    // Most new names one client may create that are still live (default
+    // 5000; negative turns the cap off). Stops a wildcard grant from creating
+    // endless names.
+    // "max_names_per_client": 5000,
+
+    // This node's share of every synthetic range; see
+    // docs/high-availability.md. Omit for a single DNS node. -slice-index N
+    // overrides index, so DNS nodes can share one config file.
     // "slice": { "index": 0, "count": 4 },
 
-    // Share mappings with the other DNS nodes; see "Peer sync".
+    // Share mappings with the other DNS nodes; see docs/high-availability.md.
     // "sync": { "peer_tag": "tag:dgw-dns", "port": 8053, "pull_interval": "15m" }
   },
   // The older top-level "dns_listen", "database" and "allocation_lease" still
@@ -234,116 +244,16 @@ DNS (obviously) handles DNS queries and handles mapping of domains to "Synthetic
 domain-gateway dns -config ./dns.json
 ```
 
-#### Slices
-Each DNS node issues addresses only from its own slice of every synthetic
-range, so two nodes never issue the same address:
+#### High availability
+Run several DNS nodes in one of two ways, both covered in
+[docs/high-availability.md](docs/high-availability.md) with examples:
 
-```jsonc
-"dns": { "slice": { "index": 0, "count": 4 } }
-```
-
-- `count` is a power of two, the most DNS nodes you ever expect, rounded up. It
-  must be the same on every DNS node. Each range is cut into `count` equal
-  sub-prefixes: a `/17` with `count: 4` gives four `/19`s, about 8k names each.
-  Ranges too small to cut are refused and logged.
-- `index` is unique per DNS node across the whole tailnet, from 0 to `count - 1`.
-  `-slice-index N` on the command line overrides it, so every DNS node can use
-  the same config file.
-  The slice of a range starts at `range start + index x (range size / count)`.
-- One `slice` setting covers every gateway. DNS learns ranges from the grants, so
-  adding a gateway needs no DNS change. A grant with several prefixes has each
-  one cut the same way.
-- Gateway ranges must be identical or fully separate, never nested. DNS refuses
-  to allocate from a range that overlaps a range in use of a different size,
-  and logs it. Known names keep resolving.
-- Within its slice a node starts at a hash of the name and probes forward to a
-  free address, so recently freed addresses are not handed out first.
-- A node answers A and PTR for every mapping it knows, in any slice.
-- DNS warns when a slice is 80% full. If one fills: shorten
-  `allocation_lease`, lower `count` or enlarge the range.
-- Changing `count`: stop all DNS nodes, change it everywhere, restart. Existing
-  mappings stay valid.
-
-With `count: 4`, `198.18.0.0/15` gives four gateways a `/17` each:
-
-| Gateway | index 0 | index 1 | index 2 | index 3 |
-| --- | --- | --- | --- | --- |
-| `198.18.0.0/17` | `198.18.0.0/19` | `198.18.32.0/19` | `198.18.64.0/19` | `198.18.96.0/19` |
-| `198.18.128.0/17` | `198.18.128.0/19` | `198.18.160.0/19` | `198.18.192.0/19` | `198.18.224.0/19` |
-| `198.19.0.0/17` | `198.19.0.0/19` | `198.19.32.0/19` | `198.19.64.0/19` | `198.19.96.0/19` |
-| `198.19.128.0/17` | `198.19.128.0/19` | `198.19.160.0/19` | `198.19.192.0/19` | `198.19.224.0/19` |
-
-`198.18.0.0/15` is reserved for benchmarking, so LANs rarely use it. Some proxy
-tools use it for their own fake IPs, which would clash on a client running one.
-
-#### Peer sync
-With `sync` configured, each DNS node serves its live mappings over HTTP on the
-tailnet (`tcp:8053` by default) and pulls every peer's full list on startup and
-every `pull_interval` (default 15m). A node then answers A and PTR for mappings
-its peers issued, and a peer that missed updates, is new or lost its disk
-catches up on its next pull.
-
-```jsonc
-"dns": {
-  "slice": { "count": 4 },          // index from -slice-index
-  "sync": { "peer_tag": "tag:dgw-dns" }
-}
-```
-
-- **Peers** are the nodes carrying `peer_tag`, read live from the tailnet.
-  Requests from nodes without the tag are refused. The policy needs
-  `tag:dgw-dns -> tag:dgw-dns` on `tcp:8053` (see above).
-- **Slices are checked** on every pull. If a peer has the same `slice.index`
-  or a different `slice.count`, this node stops allocating, logs an error
-  and keeps serving the names it knows, until the next pull shows it fixed.
-  `sync` requires a `slice` with `count` of at least 2.
-- **Merging** is keyed by IP. For the same IP and name, the newest `last_seen`
-  wins. For the same IP with a different name, the newest allocation wins
-  (a reclaimed address). Expired records are ignored, so a peer cannot bring
-  them back, and timestamps in the future are clamped. Nodes need sane clocks
-  (NTP).
-- **An empty database** cannot know which of its own addresses are in use,
-  so it answers SERVFAIL for new protected names until it completes a pull
-  from at least one peer. In a brand-new cluster, peers answering with empty
-  lists count. Start a cluster's very first node, with no peers yet, once with
-  `-bootstrap`. A database that already holds mappings is intact and may
-  allocate without peers.
-- Adding a DNS node: give it an unused `index` and the same `count`. It
-  pulls, then allocates. Replacing one: shut the old one down for good first,
-  then reuse its `index`; the new one pulls before allocating.
-
-#### Push, the preferred node and isolation
-When a node issues a new mapping it saves it, then pushes it to every peer in
-parallel over the same kept-alive HTTP connection (`POST /v1/mappings`). A
-received push is never forwarded again; pulls repair anything a push missed,
-and after each pull a node also pushes back whatever that peer lacks. Peers
-check each other's status every 5s, and a peer counts as reachable if it
-answered within the last 15s.
-
-Tailscale asks every configured resolver for a name at once and takes the first
-success, so a DNS node that waits simply loses the race when another can
-answer. DNS uses that so each new name normally gets one address:
-
-1. **Known, replicated mapping:** answered at once.
-2. **New name, this node preferred:** allocate, push, answer on the first
-   peer's acknowledgement or after 100ms.
-3. **New name, another node preferred:** wait up to 150ms for its push, and
-   answer with that address if it arrives. Otherwise do as in 2.
-4. **Isolated** (no peer reachable) **and the name is new or not yet
-   replicated:** wait 250ms, then answer from its own slice. The name keeps
-   that delay until a peer has it.
-
-The preferred node is the highest `hash(name, slice index)` among this node and
-its reachable peers. Views can differ briefly; the worst case is an extra
-address for a name. Concurrent queries for one name share one answer. AAAA and
-other record types for a protected name get an empty answer and never
-allocate.
-
-In a two-node setup the survivor cannot tell "peer down" from "I am
-isolated", so new names take the extra 250ms until the peer returns. Known
-names are unaffected. An isolated node's addresses only work if egress can
-reach that node for PTR; the delay makes clients prefer a connected node but
-cannot fix that case.
+- **Shared PostgreSQL:** every node uses one `postgres://` database and
+  allocates from the whole range. PostgreSQL must stay up.
+- **Own SQLite, slices and sync:** each node keeps its own `sqlite://` file,
+  issues addresses only from its own slice of every range
+  (`dns.slice`, index optionally from `-slice-index`), and pushes and pulls
+  mappings with its peers (`dns.sync`). Nothing shared has to stay up.
 
 Existing SQLite databases are migrated on first start: live rows move to the
 new address-keyed table and the old table is kept as
@@ -431,4 +341,4 @@ The database is DNS-only storage. PostgreSQL is a shared allocation
 registry: multiple DNS replicas can use it concurrently, converge on one
 mapping, and answer PTR records allocated by another replica. SQLite is one
 DNS node's own state, keyed by synthetic IP and loaded into memory; see
-"Slices".
+[docs/high-availability.md](docs/high-availability.md).

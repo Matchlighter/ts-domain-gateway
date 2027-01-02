@@ -35,11 +35,12 @@ type config struct {
 
 	// The DNS settings, flattened from DNS (or the older top-level keys)
 	// and then overridden by flags.
-	Listen          string        `json:"-"`
-	Database        string        `json:"-"`
-	AllocationLease string        `json:"-"`
-	Slice           *domain.Slice `json:"-"`
-	Sync            *syncConfig   `json:"-"`
+	Listen            string        `json:"-"`
+	Database          string        `json:"-"`
+	AllocationLease   string        `json:"-"`
+	Slice             *domain.Slice `json:"-"`
+	Sync              *syncConfig   `json:"-"`
+	MaxNamesPerClient int           `json:"-"`
 }
 
 // dnsSettings is the "dns" section: everything only the dns role uses.
@@ -49,6 +50,9 @@ type dnsSettings struct {
 	AllocationLease string        `json:"allocation_lease"`
 	Slice           *domain.Slice `json:"slice"`
 	Sync            *syncConfig   `json:"sync"`
+	// MaxNamesPerClient caps the live names one client may create (default
+	// 5000; negative turns the cap off).
+	MaxNamesPerClient int `json:"max_names_per_client"`
 }
 
 // legacyDNSKeys are top-level keys from before the dns section. They still
@@ -57,7 +61,7 @@ var legacyDNSKeys = map[string]string{"dns_listen": "listen", "database": "datab
 
 // flattenDNS copies the dns section, and the older top-level keys, into c.
 func (c *config) flattenDNS(fields map[string]json.RawMessage) error {
-	for _, name := range []string{"slice", "sync"} {
+	for _, name := range []string{"slice", "sync", "max_names_per_client"} {
 		if _, found := fields[name]; found {
 			return fmt.Errorf("%s belongs in the dns section: \"dns\": {\"%s\": ...}", name, name)
 		}
@@ -95,7 +99,7 @@ func (c *config) flattenDNS(fields map[string]json.RawMessage) error {
 	if c.DNS.AllocationLease != "" {
 		c.AllocationLease = c.DNS.AllocationLease
 	}
-	c.Slice, c.Sync = c.DNS.Slice, c.DNS.Sync
+	c.Slice, c.Sync, c.MaxNamesPerClient = c.DNS.Slice, c.DNS.Sync, c.DNS.MaxNamesPerClient
 	return nil
 }
 
@@ -744,7 +748,7 @@ func runDNS(ctx context.Context, c config, transport string, bootstrap bool) {
 		log.Fatal(err)
 	}
 	alloc := domain.NewAllocator()
-	lease := time.Hour
+	lease := domain.DefaultRetention
 	if c.AllocationLease != "" {
 		lease, _ = time.ParseDuration(c.AllocationLease)
 	}
@@ -758,7 +762,7 @@ func runDNS(ctx context.Context, c config, transport string, bootstrap bool) {
 		syncer := startSync(ctx, c, tailnet, sliceStore, lease, bootstrap)
 		store = &domain.Replicator{Store: sliceStore, Syncer: syncer}
 	}
-	s := &domain.Service{Identity: tailnet.Identity, Gateways: map[string]domain.Gateway{}, Allocations: alloc, Lifecycle: &domain.AllocationLifecycle{Allocator: alloc, Store: store, Lease: lease}}
+	s := &domain.Service{Identity: tailnet.Identity, Gateways: map[string]domain.Gateway{}, Allocations: alloc, Lifecycle: &domain.AllocationLifecycle{Allocator: alloc, Store: store, Lease: lease}, NameLimit: nameLimit(c)}
 	conn, err := tailnet.listenUDP(dnsListenAddress(c.Listen, tailnet.IP))
 	if err != nil {
 		log.Fatal(err)
@@ -807,6 +811,18 @@ func runDNS(ctx context.Context, c config, transport string, bootstrap bool) {
 			}
 		},
 	}).Serve(ctx, conn)
+}
+
+// nameLimit returns the per-client cap on new names; a negative
+// max_names_per_client turns it off.
+func nameLimit(c config) *domain.NameLimit {
+	switch {
+	case c.MaxNamesPerClient < 0:
+		return nil
+	case c.MaxNamesPerClient == 0:
+		return &domain.NameLimit{Max: domain.DefaultMaxNamesPerClient}
+	}
+	return &domain.NameLimit{Max: c.MaxNamesPerClient}
 }
 
 // startSync serves this node's mappings to its DNS peers and pulls theirs.

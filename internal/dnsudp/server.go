@@ -15,6 +15,10 @@ import (
 	"github.com/pires/go-proxyproto"
 )
 
+// SyntheticTTL is the TTL, in seconds, of synthetic A and PTR answers. It is
+// short so clients follow a changed mapping or range quickly.
+const SyntheticTTL = 60
+
 const (
 	TypeA    = 1
 	TypePTR  = 12
@@ -223,7 +227,7 @@ func addressAnswer(request []byte, end int, ip netip.Addr) []byte {
 		response[p], response[p+1] = 0xc0, 0x0c
 		binary.BigEndian.PutUint16(response[p+2:p+4], TypeA)
 		binary.BigEndian.PutUint16(response[p+4:p+6], 1)
-		binary.BigEndian.PutUint32(response[p+6:p+10], 600)
+		binary.BigEndian.PutUint32(response[p+6:p+10], SyntheticTTL)
 		binary.BigEndian.PutUint16(response[p+10:p+12], 4)
 		copy(response[p+12:p+16], ip.AsSlice())
 	} else {
@@ -247,7 +251,7 @@ func ptrAnswer(request []byte, end int, name string) []byte {
 	response[p], response[p+1] = 0xc0, 0x0c
 	binary.BigEndian.PutUint16(response[p+2:p+4], TypePTR)
 	binary.BigEndian.PutUint16(response[p+4:p+6], 1)
-	binary.BigEndian.PutUint32(response[p+6:p+10], 600)
+	binary.BigEndian.PutUint32(response[p+6:p+10], SyntheticTTL)
 	binary.BigEndian.PutUint16(response[p+10:p+12], uint16(len(rdata)))
 	copy(response[p+12:], rdata)
 	return response

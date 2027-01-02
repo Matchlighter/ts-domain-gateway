@@ -471,3 +471,20 @@ func TestSliceIndexFlagShareOneConfig(t *testing.T) {
 		t.Fatal("-slice-index without dns.slice.count was accepted")
 	}
 }
+
+func TestMaxNamesPerClientLivesInDNS(t *testing.T) {
+	write := func(config string) string {
+		path := filepath.Join(t.TempDir(), "config.json")
+		if err := os.WriteFile(path, []byte(config), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	cmd, err := parseCommand([]string{"dns", "-config", write(`{"dns":{"max_names_per_client":10}}`)})
+	if err != nil || nameLimit(cmd.Config).Max != 10 {
+		t.Fatalf("dns.max_names_per_client: %+v, %v", cmd.Config, err)
+	}
+	if _, err := parseCommand([]string{"dns", "-config", write(`{"max_names_per_client":10}`)}); err == nil {
+		t.Fatal("top-level max_names_per_client was accepted")
+	}
+}
