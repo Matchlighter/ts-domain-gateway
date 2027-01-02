@@ -280,8 +280,17 @@ needs no configuration and follows subnet-router failover. Exit nodes
 name back and a query without ECS is answered for the asker's own address, so a
 client cannot read another client's lookups.
 
+Headscale only shows a node another node's routes when policy lets it reach
+them, so the DNS nodes need a grant to the synthetic ranges for this check to
+see the egress routes. Egress still denies their traffic, since they carry no
+domain-gateway grant:
+
+```jsonc
+{ "src": ["tag:dgw-dns"], "dst": ["10.254.0.0/18"], "ip": ["tcp:1"] }
+```
+
 If the synthetic routes are advertised by something other than dgw egress,
-override the check with tags (DNS role only):
+or that grant is not wanted, override the check with tags (DNS role only):
 
 ```jsonc
 "dns": { "egress_tag": "tag:dgw-egress-1" }   // or a list of tags
