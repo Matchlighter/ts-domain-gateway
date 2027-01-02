@@ -107,28 +107,34 @@ They guys at Tailscale are _smart_ - they made a policy engine that is extensibl
 
 ```jsonc
 {
-  // Optional explicit bind address for DNS. Empty binds UDP 53 on the chosen
-  // Tailscale address, which is the usual and safest setting.
-  // "dns_listen": "",
-
   // Local listener for tailscaled egress transparent interception.
   // "gateway_listen": "0.0.0.0:15001",
 
   // Unix LocalAPI socket used only with -mode tailscaled.
   // "tailscaled_socket": "/var/run/tailscale/tailscaled.sock",
 
-  // DNS allocation storage, created automatically. SQLite (or no database,
-  // for memory only) is this DNS node's own state; see "Slices". A
-  // PostgreSQL URL is instead shared by every DNS replica.
-  // "database": "postgres://domain_gateway:secret@db.example:5432/domain_gateway?sslmode=require",
-  "database": "sqlite://./dgw.db",
+  // DNS role only (like "egress" for the egress role).
+  "dns": {
+    // Optional explicit bind address for DNS. Empty binds UDP 53 on the
+    // chosen Tailscale address, which is the usual and safest setting.
+    // "listen": "",
 
-  // DNS role only. This node's share of every synthetic range; see "Slices".
-  // Omit for a single DNS node.
-  // "slice": { "index": 0, "count": 4 },
+    // Allocation storage, created automatically. SQLite (or no database, for
+    // memory only) is this DNS node's own state; see "Slices". A PostgreSQL
+    // URL is instead shared by every DNS replica.
+    // "database": "postgres://domain_gateway:secret@db.example:5432/domain_gateway?sslmode=require",
+    "database": "sqlite://./dgw.db",
 
-  // DNS role only. Share mappings with the other DNS nodes; see "Peer sync".
-  // "sync": { "peer_tag": "tag:dgw-dns", "port": 8053, "pull_interval": "15m" },
+    // This node's share of every synthetic range; see "Slices". Omit for a
+    // single DNS node. -slice-index N overrides index, so DNS nodes can share
+    // one config file.
+    // "slice": { "index": 0, "count": 4 },
+
+    // Share mappings with the other DNS nodes; see "Peer sync".
+    // "sync": { "peer_tag": "tag:dgw-dns", "port": 8053, "pull_interval": "15m" }
+  },
+  // The older top-level "dns_listen", "database" and "allocation_lease" still
+  // work, but not alongside the same key in "dns".
 
   // Fallback resolver for both roles: host[:port] (port defaults to 53), or
   // "system" for the host's non-Tailscale resolver. Precedence is
@@ -233,7 +239,7 @@ Each DNS node issues addresses only from its own slice of every synthetic
 range, so two nodes never issue the same address:
 
 ```jsonc
-"slice": { "index": 0, "count": 4 }
+"dns": { "slice": { "index": 0, "count": 4 } }
 ```
 
 - `count` is a power of two, the most DNS nodes you ever expect, rounded up. It
@@ -241,6 +247,8 @@ range, so two nodes never issue the same address:
   sub-prefixes: a `/17` with `count: 4` gives four `/19`s, about 8k names each.
   Ranges too small to cut are refused and logged.
 - `index` is unique per DNS node across the whole tailnet, from 0 to `count - 1`.
+  `-slice-index N` on the command line overrides it, so every DNS node can use
+  the same config file.
   The slice of a range starts at `range start + index x (range size / count)`.
 - One `slice` setting covers every gateway. DNS learns ranges from the grants, so
   adding a gateway needs no DNS change. A grant with several prefixes has each
@@ -276,8 +284,10 @@ its peers issued, and a peer that missed updates, is new or lost its disk
 catches up on its next pull.
 
 ```jsonc
-"slice": { "index": 1, "count": 4 },
-"sync": { "peer_tag": "tag:dgw-dns" }
+"dns": {
+  "slice": { "count": 4 },          // index from -slice-index
+  "sync": { "peer_tag": "tag:dgw-dns" }
+}
 ```
 
 - **Peers** are the nodes carrying `peer_tag`, read live from the tailnet.
