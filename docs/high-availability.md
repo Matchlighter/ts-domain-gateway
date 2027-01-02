@@ -13,7 +13,7 @@ node:
 | What must stay up | PostgreSQL (and its own HA) | Nothing shared; any one DNS node is enough |
 | Config | `dns.database: postgres://...` | `dns.database: sqlite://...`, `dns.slice`, `dns.sync` |
 | Per-node settings | None, all nodes identical | A unique `slice.index` per node |
-| Not allowed with it | `slice.count > 1`, `sync` | A shared database |
+| Not allowed with it | `slice.count > 1`, `sync`, `per_identity` | A shared database |
 
 Both answer A and PTR for every mapping they know, whichever node issued it.
 Clients and egress should list every DNS node (see "Pointing clients and egress
@@ -43,7 +43,7 @@ another node allocated.
   no longer breaks a name the node already answered, but do not rely on the
   database being optional.
 - No slices: every node allocates from the whole range. Setting `slice.count`
-  above 1 or `sync` with a Postgres URL is refused at startup.
+  above 1, `sync` or `per_identity` with a Postgres URL is refused at startup.
 
 ## B. Own SQLite, slices and peer sync
 
@@ -134,6 +134,12 @@ tools use it for their own fake IPs, which would clash on a client running one.
 **IPv6.** The same formula applies, but a slice may hold at most 2^32
 addresses: `fd00:64::/96` with `count: 4` gives `/98`s, while a `/64` range is
 refused as too large to slice.
+
+**Per-identity (draft).** With `per_identity` on, every client node gets its
+own copy of the whole table: node 1 still allocates only from its column, but
+the same address can mean a different name for each client. Peers must agree
+on the setting, and only an egress routing the queried address may ask on a
+client's behalf. See "Per-identity assignments" in the README.
 
 **Inside a slice** a node starts at a hash of the name and probes forward to
 the next free address, so freed addresses are not handed out first. The

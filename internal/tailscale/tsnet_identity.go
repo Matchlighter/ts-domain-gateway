@@ -111,3 +111,12 @@ func (i TSNetIdentity) NodeTags(ctx context.Context, source netip.Addr) ([]strin
 	}
 	return response.Node.Tags, nil
 }
+
+// NodeRoutes returns the subnet routes the node using source is primary for.
+func (i TSNetIdentity) NodeRoutes(ctx context.Context, source netip.Addr) ([]netip.Prefix, error) {
+	response, err := i.Client.WhoIs(ctx, source.String())
+	if err != nil {
+		return nil, err
+	}
+	return response.Node.PrimaryRoutes, nil
+}

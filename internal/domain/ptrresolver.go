@@ -322,8 +322,17 @@ type PTRResolver struct {
 	// names. It means a duplicate slice or a bug.
 	Disagreements atomic.Uint64
 
+	// SendClient adds the client's address as an EDNS Client Subnet option,
+	// for DNS nodes with per-identity assignments.
+	SendClient bool
+
 	mu    sync.Mutex
-	cache map[netip.Addr]ptrCacheEntry
+	cache map[ptrCacheKey]ptrCacheEntry
+}
+
+// ptrCacheKey scopes a cached name to the client when SendClient is set.
+type ptrCacheKey struct {
+	client, ip netip.Addr
 }
 
 type ptrCacheEntry struct {
@@ -358,9 +367,19 @@ func durationOr(value, fallback time.Duration) time.Duration {
 
 // Lookup returns the single name a DNS node gave for ip.
 func (r *PTRResolver) Lookup(ctx context.Context, ip netip.Addr) ([]string, error) {
+	return r.LookupFrom(ctx, netip.Addr{}, ip)
+}
+
+// LookupFrom returns the name ip has for client. Without SendClient the
+// client is ignored.
+func (r *PTRResolver) LookupFrom(ctx context.Context, client, ip netip.Addr) ([]string, error) {
 	ip = ip.Unmap()
+	key := ptrCacheKey{ip: ip}
+	if r.SendClient {
+		key.client = client.Unmap()
+	}
 	now := r.now()
-	cached, hasCached := r.cached(ip)
+	cached, hasCached := r.cached(key)
 	if hasCached && now.Sub(cached.at) < durationOr(r.CacheFor, 60*time.Second) {
 		return []string{cached.name}, nil
 	}
@@ -370,40 +389,40 @@ func (r *PTRResolver) Lookup(ctx context.Context, ip netip.Addr) ([]string, erro
 		if err == nil {
 			err = errors.New("no PTR resolvers")
 		}
-		return r.stale(ip, cached, hasCached, now, err)
+		return r.stale(key, cached, hasCached, now, err)
 	}
-	name, answered, err := r.query(ctx, ip, qname, endpoints)
+	name, answered, err := r.query(ctx, key, qname, endpoints)
 	if name != "" {
 		return []string{name}, nil
 	}
 	if answered {
 		return nil, ErrPTRNotFound
 	}
-	return r.stale(ip, cached, hasCached, now, err)
+	return r.stale(key, cached, hasCached, now, err)
 }
 
-func (r *PTRResolver) cached(ip netip.Addr) (ptrCacheEntry, bool) {
+func (r *PTRResolver) cached(key ptrCacheKey) (ptrCacheEntry, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	entry, ok := r.cache[ip]
+	entry, ok := r.cache[key]
 	return entry, ok
 }
 
 // stale serves a cached answer while no DNS node could be reached at all.
-func (r *PTRResolver) stale(ip netip.Addr, cached ptrCacheEntry, ok bool, now time.Time, err error) ([]string, error) {
+func (r *PTRResolver) stale(key ptrCacheKey, cached ptrCacheEntry, ok bool, now time.Time, err error) ([]string, error) {
 	if ok && now.Sub(cached.at) < durationOr(r.StaleFor, time.Hour) {
-		r.logf("domain-gateway: no PTR resolver reachable for %s, using cached name from %s ago: %v", ip, now.Sub(cached.at).Round(time.Second), err)
+		r.logf("domain-gateway: no PTR resolver reachable for %s, using cached name from %s ago: %v", key.ip, now.Sub(cached.at).Round(time.Second), err)
 		return []string{cached.name}, nil
 	}
 	return nil, err
 }
 
-func (r *PTRResolver) remember(ip netip.Addr, name string) {
+func (r *PTRResolver) remember(key ptrCacheKey, name string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := r.now()
 	if r.cache == nil {
-		r.cache = map[netip.Addr]ptrCacheEntry{}
+		r.cache = map[ptrCacheKey]ptrCacheEntry{}
 	}
 	if len(r.cache) >= 4096 {
 		staleFor := durationOr(r.StaleFor, time.Hour)
@@ -413,13 +432,13 @@ func (r *PTRResolver) remember(ip netip.Addr, name string) {
 			}
 		}
 	}
-	r.cache[ip] = ptrCacheEntry{name: name, at: now}
+	r.cache[key] = ptrCacheEntry{name: name, at: now}
 }
 
-func (r *PTRResolver) forget(ip netip.Addr) {
+func (r *PTRResolver) forget(key ptrCacheKey) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	delete(r.cache, ip)
+	delete(r.cache, key)
 }
 
 type ptrOutcome struct {
@@ -434,14 +453,14 @@ type ptrOutcome struct {
 // query asks every endpoint in parallel. The first non-empty answer wins and
 // is returned at once; the rest are checked in the background for
 // disagreement. answered reports whether any node gave a definitive answer.
-func (r *PTRResolver) query(ctx context.Context, ip netip.Addr, qname string, endpoints []PTREndpoint) (string, bool, error) {
+func (r *PTRResolver) query(ctx context.Context, key ptrCacheKey, qname string, endpoints []PTREndpoint) (string, bool, error) {
 	// The lookup outlives this call only to check for disagreement, and
 	// always stops at its deadline.
 	lookupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), durationOr(r.Timeout, time.Second))
 	results := make(chan ptrOutcome, len(endpoints))
 	for _, endpoint := range endpoints {
 		go func(endpoint PTREndpoint) {
-			results <- r.ask(lookupCtx, endpoint, qname)
+			results <- r.ask(lookupCtx, endpoint, qname, key.client)
 		}(endpoint)
 	}
 	var errs []error
@@ -455,8 +474,8 @@ func (r *PTRResolver) query(ctx context.Context, ip netip.Addr, qname string, en
 			return "", answered, ctx.Err()
 		}
 		if outcome.name != "" {
-			r.remember(ip, outcome.name)
-			go r.verify(lookupCtx, cancel, ip, outcome, results, pending-1)
+			r.remember(key, outcome.name)
+			go r.verify(lookupCtx, cancel, key, outcome, results, pending-1)
 			return outcome.name, true, nil
 		}
 		answered = answered || outcome.answered
@@ -473,14 +492,15 @@ func (r *PTRResolver) query(ctx context.Context, ip netip.Addr, qname string, en
 
 // verify collects the remaining answers. A different name from another node
 // is logged and counted, and the cached answer is dropped.
-func (r *PTRResolver) verify(ctx context.Context, cancel context.CancelFunc, ip netip.Addr, winner ptrOutcome, results <-chan ptrOutcome, pending int) {
+func (r *PTRResolver) verify(ctx context.Context, cancel context.CancelFunc, key ptrCacheKey, winner ptrOutcome, results <-chan ptrOutcome, pending int) {
+	ip := key.ip
 	defer cancel()
 	for ; pending > 0; pending-- {
 		select {
 		case outcome := <-results:
 			if outcome.name != "" && !sameName(outcome.name, winner.name) {
 				count := r.Disagreements.Add(1)
-				r.forget(ip)
+				r.forget(key)
 				r.logf("domain-gateway: ERROR: DNS nodes disagree on %s: %s says %q, %s says %q (duplicate slice or bug; %d disagreements so far)", ip, winner.endpoint.Address, winner.name, outcome.endpoint.Address, outcome.name, count)
 			}
 		case <-ctx.Done():
@@ -495,7 +515,7 @@ func sameName(a, b string) bool {
 
 // ask sends one PTR query to endpoint, sends it again once if no reply comes
 // within the retransmit interval, and waits until the lookup's deadline.
-func (r *PTRResolver) ask(ctx context.Context, endpoint PTREndpoint, qname string) ptrOutcome {
+func (r *PTRResolver) ask(ctx context.Context, endpoint PTREndpoint, qname string, client netip.Addr) ptrOutcome {
 	outcome := ptrOutcome{endpoint: endpoint}
 	name, err := dnsmessage.NewName(qname)
 	if err != nil {
@@ -506,7 +526,16 @@ func (r *PTRResolver) ask(ctx context.Context, endpoint PTREndpoint, qname strin
 	_, _ = rand.Read(idBytes[:])
 	id := binary.BigEndian.Uint16(idBytes[:])
 	question := dnsmessage.Question{Name: name, Type: dnsmessage.TypePTR, Class: dnsmessage.ClassINET}
-	query, err := (&dnsmessage.Message{Header: dnsmessage.Header{ID: id, RecursionDesired: true}, Questions: []dnsmessage.Question{question}}).Pack()
+	message := &dnsmessage.Message{Header: dnsmessage.Header{ID: id, RecursionDesired: true}, Questions: []dnsmessage.Question{question}}
+	if client.IsValid() {
+		var opt dnsmessage.ResourceHeader
+		if err := opt.SetEDNS0(1232, dnsmessage.RCodeSuccess, false); err != nil {
+			outcome.err = err
+			return outcome
+		}
+		message.Additionals = []dnsmessage.Resource{{Header: opt, Body: &dnsmessage.OPTResource{Options: []dnsmessage.Option{clientSubnetOption(client)}}}}
+	}
+	query, err := message.Pack()
 	if err != nil {
 		outcome.err = err
 		return outcome
@@ -632,4 +661,19 @@ func reverseName(ip netip.Addr) string {
 	}
 	out.WriteString("ip6.arpa.")
 	return out.String()
+}
+
+// clientSubnetOption is an EDNS Client Subnet option (RFC 7871) naming one
+// address.
+func clientSubnetOption(address netip.Addr) dnsmessage.Option {
+	address = address.Unmap()
+	family, bits := uint16(1), byte(32)
+	if address.Is6() {
+		family, bits = 2, 128
+	}
+	data := make([]byte, 4, 4+address.BitLen()/8)
+	binary.BigEndian.PutUint16(data[0:2], family)
+	data[2] = bits
+	data = append(data, address.AsSlice()...)
+	return dnsmessage.Option{Code: 8, Data: data}
 }

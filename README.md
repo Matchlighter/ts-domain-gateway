@@ -293,6 +293,53 @@ self-check, since the routes are advertised by tailscaled itself.
 When a name resolves to several backend addresses, egress tries each in turn
 until one connects.
 
+### Per-identity assignments (draft)
+Off by default. With it on, one synthetic IP can mean a different domain for
+each client node, so 198.18.0.5 can be `app.example.com` for one node and
+`db.example.com` for another. Each client gets its own copy of the slice, and
+the name cap and retention apply per client.
+
+One switch, set in both the DNS and the egress config:
+
+```jsonc
+"per_identity": true
+// egress also needs an explicit ptr_resolver, so client addresses go only
+// to dgw DNS nodes:
+"egress": { "ptr_resolver": "tag:dgw-dns" }
+```
+
+An identity is the client node's tailnet address, not its user. Egress sends the
+client address with each PTR query as EDNS Client Subnet (ECS).
+
+A DNS node honors ECS only from an egress for the queried address: a node that
+is the primary router for a route containing it, as the tailnet reports. That
+needs no configuration and follows subnet-router failover. Exit nodes
+(default routes) do not count. From any other node, a query with ECS gets no
+name back and a query without ECS is answered for the asker's own address, so a
+client cannot read another client's lookups.
+
+Headscale only shows a node another node's routes when policy lets it reach
+them, so the DNS nodes need a grant to the synthetic ranges for this check to
+see the egress routes. Egress still denies their traffic, since they carry no
+domain-gateway grant:
+
+```jsonc
+{ "src": ["tag:dgw-dns"], "dst": ["10.254.0.0/18"], "ip": ["tcp:1"] }
+```
+
+If the synthetic routes are advertised by something other than dgw egress,
+or that grant is not wanted, override the check with tags (DNS role only):
+
+```jsonc
+"dns": { "egress_tag": "tag:dgw-egress-1" }   // or a list of tags
+```
+
+Peers must agree on the setting: a sync dump with a different `per_identity`
+counts as a conflict. Postgres is not supported.
+
+Open questions: identity by node or by user; ECS versus a label in the PTR
+name; whether the name cap should stay per client.
+
 ## Code layout
 - `internal/domain`: grants, allocation, slices, peer sync, PTR lookup and the
   egress proxy. No Tailscale imports.

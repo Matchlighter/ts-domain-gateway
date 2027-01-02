@@ -176,7 +176,7 @@ func TestPTRResolverDisagreementIsCountedAndUncached(t *testing.T) {
 	if got := r.Disagreements.Load(); got != 1 {
 		t.Fatalf("disagreements = %d, want 1", got)
 	}
-	if _, ok := r.cached(syntheticIP); ok {
+	if _, ok := r.cached(ptrCacheKey{ip: syntheticIP}); ok {
 		t.Fatal("a disputed answer stayed cached")
 	}
 	mu.Lock()
@@ -390,4 +390,62 @@ func TestReverseName(t *testing.T) {
 	if got := reverseName(netip.MustParseAddr("2001:db8::1")); got != "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa." {
 		t.Fatalf("v6 = %q", got)
 	}
+}
+
+type syncMutex = sync.Mutex
+
+// newFakeDNSWithQuery answers each PTR query with the name reply returns
+// for the raw query.
+func newFakeDNSWithQuery(t *testing.T, reply func([]byte) string) string {
+	t.Helper()
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	go func() {
+		buffer := make([]byte, 1500)
+		for {
+			n, from, err := conn.ReadFrom(buffer)
+			if err != nil {
+				return
+			}
+			var query dnsmessage.Message
+			if err := query.Unpack(buffer[:n]); err != nil {
+				continue
+			}
+			name := reply(append([]byte(nil), buffer[:n]...))
+			response := dnsmessage.Message{Header: dnsmessage.Header{ID: query.ID, Response: true}, Questions: query.Questions, Answers: []dnsmessage.Resource{{
+				Header: dnsmessage.ResourceHeader{Name: query.Questions[0].Name, Type: dnsmessage.TypePTR, Class: dnsmessage.ClassINET, TTL: 60},
+				Body:   &dnsmessage.PTRResource{PTR: dnsmessage.MustNewName(name)},
+			}}}
+			packed, _ := response.Pack()
+			conn.WriteTo(packed, from)
+		}
+	}()
+	return conn.LocalAddr().String()
+}
+
+// clientSubnetOf returns a query's EDNS Client Subnet as a prefix string.
+func clientSubnetOf(query []byte) string {
+	var message dnsmessage.Message
+	if err := message.Unpack(query); err != nil {
+		return ""
+	}
+	for _, additional := range message.Additionals {
+		opt, ok := additional.Body.(*dnsmessage.OPTResource)
+		if !ok {
+			continue
+		}
+		for _, option := range opt.Options {
+			if option.Code == 8 && len(option.Data) >= 4 {
+				addr, ok := netip.AddrFromSlice(option.Data[4:])
+				if !ok {
+					return ""
+				}
+				return netip.PrefixFrom(addr.Unmap(), int(option.Data[2])).String()
+			}
+		}
+	}
+	return ""
 }

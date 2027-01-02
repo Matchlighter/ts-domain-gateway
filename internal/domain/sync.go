@@ -34,10 +34,13 @@ type SyncRecord struct {
 // SyncDump is a node's full list of live mappings, with its slice so peers
 // can detect a duplicate index or a count mismatch.
 type SyncDump struct {
-	Version int          `json:"version"`
-	Index   int          `json:"index"`
-	Count   int          `json:"count"`
-	Records []SyncRecord `json:"records"`
+	Version int `json:"version"`
+	Index   int `json:"index"`
+	Count   int `json:"count"`
+	// PerIdentity is set by nodes that scope mappings by client identity.
+	// A record's range then starts with its identity scope.
+	PerIdentity bool         `json:"per_identity,omitempty"`
+	Records     []SyncRecord `json:"records"`
 }
 
 func unixMilli(t time.Time) int64 { return t.UnixMilli() }
@@ -46,19 +49,19 @@ func unixMilli(t time.Time) int64 { return t.UnixMilli() }
 func (s *SliceStore) Dump(now time.Time, lease time.Duration) SyncDump {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	dump := SyncDump{Version: SyncVersion, Index: s.slice.Index, Count: s.slice.count(), Records: make([]SyncRecord, 0, len(s.byIP))}
-	for ip, record := range s.byIP {
+	dump := SyncDump{Version: SyncVersion, Index: s.slice.Index, Count: s.slice.count(), PerIdentity: s.perIdentity, Records: make([]SyncRecord, 0, len(s.byIP))}
+	for at, record := range s.byIP {
 		if !live(record, now, lease) {
 			continue
 		}
-		dump.Records = append(dump.Records, SyncRecord{Range: record.gateway, Name: record.domain, IP: ip.String(), AllocatedAt: unixMilli(record.allocatedAt), LastSeen: unixMilli(record.lastSeen)})
+		dump.Records = append(dump.Records, SyncRecord{Range: record.gateway, Name: record.domain, IP: at.ip.String(), AllocatedAt: unixMilli(record.allocatedAt), LastSeen: unixMilli(record.lastSeen)})
 	}
 	sort.Slice(dump.Records, func(i, j int) bool { return dump.Records[i].IP < dump.Records[j].IP })
 	return dump
 }
 
 type mergeChange struct {
-	ip     netip.Addr
+	at     slot
 	record *sliceRecord
 }
 
@@ -76,7 +79,7 @@ type mergeChange struct {
 func (s *SliceStore) Merge(ctx context.Context, records []SyncRecord, now time.Time, lease time.Duration) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	staged := map[netip.Addr]*sliceRecord{}
+	staged := map[slot]*sliceRecord{}
 	for _, incoming := range records {
 		ip, err := netip.ParseAddr(incoming.IP)
 		if err != nil || incoming.Range == "" || incoming.Name == "" {
@@ -98,9 +101,10 @@ func (s *SliceStore) Merge(ctx context.Context, records []SyncRecord, now time.T
 		if !live(candidate, now, lease) {
 			continue
 		}
-		current := staged[ip]
+		at := slot{scopeOf(incoming.Range), ip}
+		current := staged[at]
 		if current == nil {
-			current = s.byIP[ip]
+			current = s.byIP[at]
 			// The peer holds what we hold: it is replicated.
 			if current != nil && current.gateway == candidate.gateway && current.domain == candidate.domain {
 				current.replicated = true
@@ -110,15 +114,15 @@ func (s *SliceStore) Merge(ctx context.Context, records []SyncRecord, now time.T
 		if next == nil {
 			continue
 		}
-		staged[ip] = next
+		staged[at] = next
 	}
 	if len(staged) == 0 {
 		return 0, nil
 	}
 
 	final := make([]mergeChange, 0, len(staged))
-	for ip, record := range staged {
-		final = append(final, mergeChange{ip: ip, record: record})
+	for at, record := range staged {
+		final = append(final, mergeChange{at: at, record: record})
 	}
 	if s.db != nil {
 		tx, err := s.db.BeginTx(ctx, nil)
@@ -128,9 +132,9 @@ func (s *SliceStore) Merge(ctx context.Context, records []SyncRecord, now time.T
 		defer tx.Rollback()
 		for _, change := range final {
 			r := change.record
-			if _, err := tx.ExecContext(ctx, `INSERT INTO dgw_mappings (ip, gateway, domain, allocated_at, last_seen) VALUES (?, ?, ?, ?, ?)
-				ON CONFLICT (ip) DO UPDATE SET gateway = excluded.gateway, domain = excluded.domain, allocated_at = excluded.allocated_at, last_seen = excluded.last_seen`,
-				change.ip.String(), r.gateway, r.domain, r.allocatedAt.UnixNano(), r.lastSeen.UnixNano()); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO dgw_mappings (scope, ip, gateway, domain, allocated_at, last_seen) VALUES (?, ?, ?, ?, ?, ?)
+				ON CONFLICT (scope, ip) DO UPDATE SET gateway = excluded.gateway, domain = excluded.domain, allocated_at = excluded.allocated_at, last_seen = excluded.last_seen`,
+				change.at.scope, change.at.ip.String(), r.gateway, r.domain, r.allocatedAt.UnixNano(), r.lastSeen.UnixNano()); err != nil {
 				return 0, err
 			}
 		}
@@ -141,14 +145,14 @@ func (s *SliceStore) Merge(ctx context.Context, records []SyncRecord, now time.T
 	for _, change := range final {
 		change.record.persisted = change.record.lastSeen
 		change.record.replicated = true
-		if existing, ok := s.byIP[change.ip]; ok && existing.gateway == change.record.gateway && existing.domain == change.record.domain {
+		if existing, ok := s.byIP[change.at]; ok && existing.gateway == change.record.gateway && existing.domain == change.record.domain {
 			existing.lastSeen = change.record.lastSeen
 			existing.persisted = change.record.lastSeen
 			existing.replicated = true
 			s.noteRangesLocked(existing.prefixes, existing.lastSeen)
 			continue
 		}
-		s.insertLocked(change.ip, change.record)
+		s.insertLocked(change.at, change.record)
 		s.wakeLocked(sliceKey(change.record.gateway, change.record.domain))
 	}
 	return len(final), nil
@@ -294,7 +298,7 @@ func (y *Syncer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	switch {
 	case r.URL.Path == StatusPath:
-		_ = json.NewEncoder(w).Encode(SyncDump{Version: SyncVersion, Index: self.Index, Count: self.Count})
+		_ = json.NewEncoder(w).Encode(SyncDump{Version: SyncVersion, Index: self.Index, Count: self.Count, PerIdentity: y.Store.PerIdentity()})
 	case r.Method == http.MethodPost:
 		var push SyncDump
 		if err := json.NewDecoder(io.LimitReader(r.Body, 64<<20)).Decode(&push); err != nil || push.Version != SyncVersion {
@@ -305,7 +309,7 @@ func (y *Syncer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "merge failed", http.StatusServiceUnavailable)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(SyncDump{Version: SyncVersion, Index: self.Index, Count: self.Count})
+		_ = json.NewEncoder(w).Encode(SyncDump{Version: SyncVersion, Index: self.Index, Count: self.Count, PerIdentity: y.Store.PerIdentity()})
 	default:
 		_ = json.NewEncoder(w).Encode(y.Store.Dump(y.now(), y.lease()))
 	}
@@ -392,7 +396,7 @@ func (y *Syncer) PullOnce(ctx context.Context) error {
 			continue
 		}
 		succeeded++
-		if conflict := sliceConflict(result.Peer, result.Dump, self); conflict != "" {
+		if conflict := sliceConflict(result.Peer, result.Dump, self, y.Store.PerIdentity()); conflict != "" {
 			conflicts = append(conflicts, conflict)
 		}
 	}
@@ -573,14 +577,17 @@ func (y *Syncer) HeartbeatOnce(ctx context.Context) {
 			continue
 		}
 		y.contact(a.peer, a.dump.Index, a.dump.Count)
-		if conflict := sliceConflict(a.peer, a.dump, self); conflict != "" {
+		if conflict := sliceConflict(a.peer, a.dump, self, y.Store.PerIdentity()); conflict != "" {
 			conflicts = append(conflicts, conflict)
 		}
 	}
 	y.setConflict(conflicts)
 }
 
-func sliceConflict(peer string, dump SyncDump, self Slice) string {
+func sliceConflict(peer string, dump SyncDump, self Slice, perIdentity bool) string {
+	if dump.PerIdentity != perIdentity {
+		return fmt.Sprintf("peer %s has per_identity %v, this node has %v", peer, dump.PerIdentity, perIdentity)
+	}
 	if dump.Count != self.Count {
 		return fmt.Sprintf("peer %s has slice.count %d, this node has %d", peer, dump.Count, self.Count)
 	}
@@ -609,7 +616,7 @@ func (y *Syncer) getJSON(ctx context.Context, peer, path string, into any) error
 // post sends records to one peer and waits for its acknowledgement.
 func (y *Syncer) post(ctx context.Context, peer string, records []SyncRecord) error {
 	self := y.Store.SliceConfig()
-	body, err := json.Marshal(SyncDump{Version: SyncVersion, Index: self.Index, Count: self.Count, Records: records})
+	body, err := json.Marshal(SyncDump{Version: SyncVersion, Index: self.Index, Count: self.Count, PerIdentity: y.Store.PerIdentity(), Records: records})
 	if err != nil {
 		return err
 	}
