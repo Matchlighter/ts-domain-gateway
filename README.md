@@ -103,19 +103,16 @@ They guys at Tailscale are _smart_ - they made a policy engine that is extensibl
             }
         },
         {
-            // Each gateway's synthetic ranges, defined once. Target every DNS
-            // node and every egress node. An egress advertises the ranges of the
-            // gateways named after its own tags; DNS allocates from them for
-            // grants that name the gateway.
+            // Each gateway's synthetic ranges, defined once: one attr per
+            // gateway, "...gateway:<egress tag>=<range>[,<range>...]". Target
+            // every DNS node and every egress node. An egress advertises the
+            // ranges of the gateways named after its own tags; DNS allocates
+            // from them for grants that name the gateway.
             "target": ["tag:dgw-dns", "tag:dgw-egress-1", "tag:dgw-egress-2"],
-            "app": {
-                "matchlighter.net/domain-gateway": [{
-                    "gateways": {
-                        "tag:dgw-egress-1": { "range": ["10.254.0.0/18"] },
-                        "tag:dgw-egress-2": { "range": ["10.254.64.0/18"] }
-                    }
-                }]
-            }
+            "attr": [
+                "matchlighter.net/domain-gateway/gateway:tag:dgw-egress-1=10.254.0.0/18",
+                "matchlighter.net/domain-gateway/gateway:tag:dgw-egress-2=10.254.64.0/18"
+            ]
         },
     ]
 }
@@ -231,9 +228,19 @@ They guys at Tailscale are _smart_ - they made a policy engine that is extensibl
 
 ### Gateways
 A grant can name its gateway (`"gateway": "tag:dgw-egress-1"`) instead of
-repeating ranges, with each gateway's ranges defined once in the `gateways`
-NodeAttr (see the policy above). The gateway's name is its egress tag, the
-same tag as the network grant's `via`.
+repeating ranges, with each gateway's ranges defined once in a NodeAttr (see
+the policy above). The gateway's name is its egress tag, the same tag as the
+network grant's `via`.
+
+Two NodeAttr forms define gateways, and they may be mixed:
+
+- **`attr` strings** (shown above): works with released Headscale, which
+  delivers key-only attrs but not valued `app` NodeAttrs.
+- **`app` payload**, for Headscale builds with valued NodeAttrs and for
+  Tailscale: `{"gateways": {"tag:dgw-egress-1": {"range": ["10.254.0.0/18"]}}}`.
+  Released Headscale (through v0.30.0-beta.1) rejects a policy that has an
+  `app` block in `nodeAttrs`, and that includes the `upstreamDNS` example
+  above.
 
 - **Egress** advertises the ranges of the gateways named after its own tags,
   as read at startup, and logs them. Without a matching gateway it uses

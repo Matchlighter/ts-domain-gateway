@@ -17,6 +17,38 @@ import (
 // grant's via.
 type GatewayRanges map[string][]netip.Prefix
 
+// GatewayAttrPrefix starts a key-only NodeAttr that defines one gateway:
+//
+//	matchlighter.net/domain-gateway/gateway:tag:dgw-egress-1=10.254.0.0/18,10.254.64.0/18
+//
+// Released Headscale delivers only key-only attrs ("attr"), not valued
+// "app" nodeAttrs, so this form works there. Ranges keep their order.
+const GatewayAttrPrefix = NodeConfigCapability + "/gateway:"
+
+// gatewayAttrEntries turns gateway attrs into gateways-map entries, in name
+// order, so parseGatewayRanges handles both forms the same way. A malformed
+// attr becomes an entry parseGatewayRanges rejects.
+func gatewayAttrEntries(caps map[string]json.RawMessage) []json.RawMessage {
+	var keys []string
+	for key := range caps {
+		if strings.HasPrefix(key, GatewayAttrPrefix) {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	entries := make([]json.RawMessage, 0, len(keys))
+	for _, key := range keys {
+		name, ranges, _ := strings.Cut(strings.TrimPrefix(key, GatewayAttrPrefix), "=")
+		var values []string
+		if ranges != "" {
+			values = strings.Split(ranges, ",")
+		}
+		entry, _ := json.Marshal(map[string]map[string][]string{name: {"range": values}})
+		entries = append(entries, entry)
+	}
+	return entries
+}
+
 // parseGatewayRanges merges the gateways maps of every NodeAttr entry. A
 // name defined twice must agree, ranges must be IPv4, masked and not
 // overlapping, and no range may be shared by two gateways, since one range

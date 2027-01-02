@@ -155,3 +155,32 @@ func TestProxyUpstreamIsNodeAttrOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestNodeAttrGatewayStringAttrs(t *testing.T) {
+	caps := map[string]json.RawMessage{
+		GatewayAttrPrefix + "tag:dgw-egress-1=10.254.0.0/18,10.254.64.0/18": nil,
+		GatewayAttrPrefix + "tag:dgw-egress-2=10.254.128.0/18":              nil,
+	}
+	got, ok := ConfigFromNodeAttrs(caps)
+	first := got.Gateways["tag:dgw-egress-1"]
+	if !ok || got.GatewaysErr != nil || got.UpstreamDNS != "system" || len(got.Gateways) != 2 || len(first) != 2 || first[1] != netip.MustParsePrefix("10.254.64.0/18") {
+		t.Fatalf("string attrs = %#v, %v", got, ok)
+	}
+	// Both forms together merge, and must agree.
+	caps[NodeConfigCapability] = json.RawMessage(`[{"upstreamDNS":"192.0.2.53","gateways":{"tag:dgw-egress-2":{"range":["10.254.128.0/18"]}}}]`)
+	if got, ok := ConfigFromNodeAttrs(caps); !ok || got.GatewaysErr != nil || len(got.Gateways) != 2 || got.UpstreamDNS != "192.0.2.53:53" {
+		t.Fatalf("both forms = %#v, %v", got, ok)
+	}
+	for _, bad := range []string{"tag:dgw-egress-1", "tag:dgw-egress-1=", "tag:dgw-egress-1=10.254.0.1/18", "dgw-egress-1=10.254.0.0/18", "tag:dgw-egress-3=10.254.0.0/19"} {
+		caps := map[string]json.RawMessage{
+			GatewayAttrPrefix + "tag:dgw-egress-1=10.254.0.0/18": nil,
+			GatewayAttrPrefix + bad:                              nil,
+		}
+		if bad == "tag:dgw-egress-1" || bad == "tag:dgw-egress-1=" || bad == "tag:dgw-egress-1=10.254.0.1/18" {
+			caps = map[string]json.RawMessage{GatewayAttrPrefix + bad: nil}
+		}
+		if got, _ := ConfigFromNodeAttrs(caps); got.GatewaysErr == nil {
+			t.Fatalf("accepted gateway attr %q: %#v", bad, got)
+		}
+	}
+}

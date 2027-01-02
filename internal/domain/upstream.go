@@ -43,9 +43,14 @@ type NodeConfig struct {
 // config; an invalid gateways map is only dropped, with GatewaysErr set, so it
 // cannot take the resolver with it.
 func ConfigFromNodeAttrs(caps map[string]json.RawMessage) (NodeConfig, bool) {
+	gatewayAttrs := gatewayAttrEntries(caps)
 	raw, ok := caps[NodeConfigCapability]
 	if !ok {
-		return NodeConfig{UpstreamDNS: "system"}, true
+		result := NodeConfig{UpstreamDNS: "system"}
+		if len(gatewayAttrs) > 0 {
+			result.Gateways, result.GatewaysErr = parseGatewayRanges(gatewayAttrs)
+		}
+		return result, true
 	}
 	var values []json.RawMessage
 	if json.Unmarshal(raw, &values) != nil || len(values) == 0 {
@@ -80,6 +85,7 @@ func ConfigFromNodeAttrs(caps map[string]json.RawMessage) (NodeConfig, bool) {
 	if result.UpstreamDNS == "" {
 		result.UpstreamDNS = "system"
 	}
+	gatewayEntries = append(gatewayEntries, gatewayAttrs...)
 	if len(gatewayEntries) > 0 {
 		result.Gateways, result.GatewaysErr = parseGatewayRanges(gatewayEntries)
 	}

@@ -37,7 +37,8 @@ func TestReadmePolicyUsesValuedNodeAttrAppPayload(t *testing.T) {
 	}
 	var policy struct {
 		NodeAttrs []struct {
-			App map[string]json.RawMessage `json:"app"`
+			App  map[string]json.RawMessage `json:"app"`
+			Attr []string                   `json:"attr"`
 		}
 	}
 	if err := json.Unmarshal(standard, &policy); err != nil {
@@ -47,6 +48,17 @@ func TestReadmePolicyUsesValuedNodeAttrAppPayload(t *testing.T) {
 		t.Fatal("README policy has no NodeAttrs")
 	}
 	for _, nodeAttr := range policy.NodeAttrs {
+		if len(nodeAttr.Attr) > 0 {
+			// Key-only gateway attrs.
+			caps := map[string]json.RawMessage{}
+			for _, attr := range nodeAttr.Attr {
+				caps[attr] = nil
+			}
+			if config, ok := domain.ConfigFromNodeAttrs(caps); !ok || config.GatewaysErr != nil || len(config.Gateways) != len(nodeAttr.Attr) {
+				t.Fatalf("README gateway attrs = %+v, %v", config, ok)
+			}
+			continue
+		}
 		raw, ok := nodeAttr.App[domain.NodeConfigCapability]
 		if !ok {
 			t.Fatalf("README NodeAttr must use app.%s for its valued payload", domain.NodeConfigCapability)
@@ -67,23 +79,31 @@ func TestReadmePolicyDomainGrantUsesIPPortPolicy(t *testing.T) {
 			App map[string]json.RawMessage `json:"app"`
 		}
 		NodeAttrs []struct {
-			App map[string]json.RawMessage `json:"app"`
+			App  map[string]json.RawMessage `json:"app"`
+			Attr []string                   `json:"attr"`
 		} `json:"nodeAttrs"`
 	}
 	if err := json.Unmarshal(standard, &policy); err != nil {
 		t.Fatal(err)
 	}
 	// The README grant names its gateway; resolve it with the README's own
-	// gateways NodeAttr.
+	// NodeAttrs, as a node targeted by all of them would see them.
+	caps := map[string]json.RawMessage{}
 	var entries []json.RawMessage
 	for _, attr := range policy.NodeAttrs {
+		for _, key := range attr.Attr {
+			caps[key] = nil
+		}
 		var values []json.RawMessage
 		if err := json.Unmarshal(attr.App[domain.NodeConfigCapability], &values); err == nil {
 			entries = append(entries, values...)
 		}
 	}
-	merged, _ := json.Marshal(entries)
-	nodeConfig, ok := domain.ConfigFromNodeAttrs(map[string]json.RawMessage{domain.NodeConfigCapability: merged})
+	if len(entries) > 0 {
+		merged, _ := json.Marshal(entries)
+		caps[domain.NodeConfigCapability] = merged
+	}
+	nodeConfig, ok := domain.ConfigFromNodeAttrs(caps)
 	if !ok || nodeConfig.GatewaysErr != nil || len(nodeConfig.Gateways) == 0 {
 		t.Fatalf("README gateways NodeAttr = %+v, %v", nodeConfig, ok)
 	}
