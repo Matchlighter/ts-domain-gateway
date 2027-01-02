@@ -101,6 +101,10 @@ func (s *SliceStore) Merge(ctx context.Context, records []SyncRecord, now time.T
 		current := staged[ip]
 		if current == nil {
 			current = s.byIP[ip]
+			// The peer holds what we hold: it is replicated.
+			if current != nil && current.gateway == candidate.gateway && current.domain == candidate.domain {
+				current.replicated = true
+			}
 		}
 		next := mergeRecord(current, candidate, now, lease)
 		if next == nil {
@@ -111,6 +115,7 @@ func (s *SliceStore) Merge(ctx context.Context, records []SyncRecord, now time.T
 	if len(staged) == 0 {
 		return 0, nil
 	}
+
 	final := make([]mergeChange, 0, len(staged))
 	for ip, record := range staged {
 		final = append(final, mergeChange{ip: ip, record: record})
@@ -135,13 +140,16 @@ func (s *SliceStore) Merge(ctx context.Context, records []SyncRecord, now time.T
 	}
 	for _, change := range final {
 		change.record.persisted = change.record.lastSeen
+		change.record.replicated = true
 		if existing, ok := s.byIP[change.ip]; ok && existing.gateway == change.record.gateway && existing.domain == change.record.domain {
 			existing.lastSeen = change.record.lastSeen
 			existing.persisted = change.record.lastSeen
+			existing.replicated = true
 			s.noteRangesLocked(existing.prefixes, existing.lastSeen)
 			continue
 		}
 		s.insertLocked(change.ip, change.record)
+		s.wakeLocked(sliceKey(change.record.gateway, change.record.domain))
 	}
 	return len(final), nil
 }
@@ -196,11 +204,25 @@ type Syncer struct {
 	clientOnce sync.Once
 	client     *http.Client
 
+	// Heartbeat is how often peers are checked. Default 5s.
+	Heartbeat time.Duration
+	// ReachableFor is how recently a peer must have answered to count as
+	// reachable. Default 15s.
+	ReachableFor time.Duration
+
 	mu           sync.Mutex
 	lastConflict string
 	conflictLog  time.Time
 	lastPull     map[string]time.Time
 	waitLogged   bool
+	peers        map[string]*peerState
+}
+
+// peerState is what this node last heard from a peer, keyed by its sync
+// address.
+type peerState struct {
+	index, count int
+	lastOK       time.Time
 }
 
 func (y *Syncer) now() time.Time {
@@ -238,15 +260,23 @@ const DefaultPullInterval = 15 * time.Minute
 // SyncPath is the HTTP path peers pull from.
 const SyncPath = "/v1/mappings"
 
-// ServeHTTP answers a peer's pull with this node's full list. Only callers
-// carrying the peer tag are answered.
+// StatusPath answers heartbeats with this node's slice.
+const StatusPath = "/v1/status"
+
+// ServeHTTP serves peers: GET SyncPath returns this node's full list, POST
+// SyncPath merges a peer's push (never re-forwarded), and GET StatusPath is a
+// heartbeat. Only callers carrying the peer tag are answered.
 func (y *Syncer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != SyncPath {
+	if r.URL.Path != SyncPath && r.URL.Path != StatusPath {
 		http.NotFound(w, r)
 		return
 	}
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", http.MethodGet)
+	allowed := http.MethodGet
+	if r.URL.Path == SyncPath {
+		allowed = "GET, POST"
+	}
+	if r.Method != http.MethodGet && !(r.Method == http.MethodPost && r.URL.Path == SyncPath) {
+		w.Header().Set("Allow", allowed)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
@@ -260,8 +290,25 @@ func (y *Syncer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
+	self := y.Store.SliceConfig()
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(y.Store.Dump(y.now(), y.lease()))
+	switch {
+	case r.URL.Path == StatusPath:
+		_ = json.NewEncoder(w).Encode(SyncDump{Version: SyncVersion, Index: self.Index, Count: self.Count})
+	case r.Method == http.MethodPost:
+		var push SyncDump
+		if err := json.NewDecoder(io.LimitReader(r.Body, 64<<20)).Decode(&push); err != nil || push.Version != SyncVersion {
+			http.Error(w, "bad push", http.StatusBadRequest)
+			return
+		}
+		if _, err := y.Store.Merge(r.Context(), push.Records, y.now(), y.lease()); err != nil {
+			http.Error(w, "merge failed", http.StatusServiceUnavailable)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(SyncDump{Version: SyncVersion, Index: self.Index, Count: self.Count})
+	default:
+		_ = json.NewEncoder(w).Encode(y.Store.Dump(y.now(), y.lease()))
+	}
 }
 
 func hasTag(tags []string, tag string) bool {
@@ -284,8 +331,9 @@ func (y *Syncer) Serve(ctx context.Context, listener net.Listener) error {
 	return err
 }
 
-// Run pulls from peers until ctx ends.
+// Run pulls from peers, and checks they are reachable, until ctx ends.
 func (y *Syncer) Run(ctx context.Context) {
+	go y.heartbeats(ctx)
 	for {
 		_ = y.PullOnce(ctx)
 		wait := durationOr(y.Interval, DefaultPullInterval)
@@ -343,10 +391,8 @@ func (y *Syncer) PullOnce(ctx context.Context) error {
 			continue
 		}
 		succeeded++
-		if result.Dump.Count != self.Count {
-			conflicts = append(conflicts, fmt.Sprintf("peer %s has slice.count %d, this node has %d", result.Peer, result.Dump.Count, self.Count))
-		} else if result.Dump.Index == self.Index {
-			conflicts = append(conflicts, fmt.Sprintf("peer %s also has slice.index %d", result.Peer, self.Index))
+		if conflict := sliceConflict(result.Peer, result.Dump, self); conflict != "" {
+			conflicts = append(conflicts, conflict)
 		}
 	}
 	if len(errs) != 0 {
@@ -436,7 +482,179 @@ func (y *Syncer) pull(ctx context.Context, peer string) PullResult {
 	}
 	y.lastPull[peer] = y.now()
 	y.mu.Unlock()
+	y.contact(peer, result.Dump.Index, result.Dump.Count)
+	// Repair the other direction: give the peer what it lacks, such as names
+	// this node issued while cut off.
+	if missing := y.Store.Missing(result.Dump, y.now(), y.lease()); len(missing) != 0 {
+		if err := y.post(ctx, peer, missing); err != nil {
+			y.logf("domain-gateway: pushing %d missing mappings to %s failed: %v", len(missing), peer, err)
+		}
+	}
 	return result
+}
+
+// contact records a successful exchange with a peer, by its sync address.
+func (y *Syncer) contact(peer string, index, count int) {
+	y.mu.Lock()
+	defer y.mu.Unlock()
+	if y.peers == nil {
+		y.peers = map[string]*peerState{}
+	}
+	y.peers[peer] = &peerState{index: index, count: count, lastOK: y.now()}
+}
+
+// Reachable returns the slice indexes of peers that answered recently.
+// Isolation is judged by this, not by the control plane's online flag.
+func (y *Syncer) Reachable() []int {
+	y.mu.Lock()
+	defer y.mu.Unlock()
+	now := y.now()
+	window := durationOr(y.ReachableFor, 15*time.Second)
+	var indexes []int
+	for _, peer := range y.peers {
+		if now.Sub(peer.lastOK) < window {
+			indexes = append(indexes, peer.index)
+		}
+	}
+	sort.Ints(indexes)
+	return indexes
+}
+
+// heartbeats checks every peer's status until ctx ends.
+func (y *Syncer) heartbeats(ctx context.Context) {
+	for {
+		y.HeartbeatOnce(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(durationOr(y.Heartbeat, 5*time.Second)):
+		}
+	}
+}
+
+// HeartbeatOnce asks every peer for its slice. Answers count as contact and
+// are checked for slice conflicts, like a pull.
+func (y *Syncer) HeartbeatOnce(ctx context.Context) {
+	peers, err := y.Peers(ctx)
+	if err != nil || len(peers) == 0 {
+		return
+	}
+	type answer struct {
+		peer string
+		dump SyncDump
+		err  error
+	}
+	answers := make(chan answer, len(peers))
+	for _, peer := range peers {
+		go func(peer string) {
+			requestCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			var dump SyncDump
+			err := y.getJSON(requestCtx, peer, StatusPath, &dump)
+			answers <- answer{peer, dump, err}
+		}(peer)
+	}
+	self := y.Store.SliceConfig()
+	var conflicts []string
+	for range peers {
+		a := <-answers
+		if a.err != nil || a.dump.Version != SyncVersion {
+			continue
+		}
+		y.contact(a.peer, a.dump.Index, a.dump.Count)
+		if conflict := sliceConflict(a.peer, a.dump, self); conflict != "" {
+			conflicts = append(conflicts, conflict)
+		}
+	}
+	y.setConflict(conflicts)
+}
+
+func sliceConflict(peer string, dump SyncDump, self Slice) string {
+	if dump.Count != self.Count {
+		return fmt.Sprintf("peer %s has slice.count %d, this node has %d", peer, dump.Count, self.Count)
+	}
+	if dump.Index == self.Index {
+		return fmt.Sprintf("peer %s also has slice.index %d", peer, self.Index)
+	}
+	return ""
+}
+
+func (y *Syncer) getJSON(ctx context.Context, peer, path string, into any) error {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+peer+path, nil)
+	if err != nil {
+		return err
+	}
+	response, err := y.httpClient().Do(request)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return fmt.Errorf("HTTP %s", response.Status)
+	}
+	return json.NewDecoder(io.LimitReader(response.Body, 64<<20)).Decode(into)
+}
+
+// post sends records to one peer and waits for its acknowledgement.
+func (y *Syncer) post(ctx context.Context, peer string, records []SyncRecord) error {
+	self := y.Store.SliceConfig()
+	body, err := json.Marshal(SyncDump{Version: SyncVersion, Index: self.Index, Count: self.Count, Records: records})
+	if err != nil {
+		return err
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+peer+SyncPath, strings.NewReader(string(body)))
+	if err != nil {
+		return err
+	}
+	request.Header.Set("Content-Type", "application/json")
+	response, err := y.httpClient().Do(request)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return fmt.Errorf("HTTP %s", response.Status)
+	}
+	var ack SyncDump
+	if err := json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&ack); err != nil {
+		return err
+	}
+	y.contact(peer, ack.Index, ack.Count)
+	y.Store.MarkReplicated(records)
+	return nil
+}
+
+// Push sends new mappings to every peer in parallel and returns once one
+// peer has acknowledged them or wait has passed, reporting which. Sends to
+// slower peers finish in the background.
+func (y *Syncer) Push(ctx context.Context, records []SyncRecord, wait time.Duration) bool {
+	peers, err := y.Peers(ctx)
+	if err != nil || len(peers) == 0 {
+		return false
+	}
+	acked := make(chan struct{}, len(peers))
+	sendCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	var wg sync.WaitGroup
+	for _, peer := range peers {
+		wg.Add(1)
+		go func(peer string) {
+			defer wg.Done()
+			if err := y.post(sendCtx, peer, records); err == nil {
+				acked <- struct{}{}
+			}
+		}(peer)
+	}
+	go func() { wg.Wait(); cancel() }()
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-acked:
+		return true
+	case <-timer.C:
+		return false
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // TaggedPeers lists the sync address of every node carrying tag except this

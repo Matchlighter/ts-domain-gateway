@@ -312,10 +312,38 @@ catches up on its next pull.
   pulls, then allocates. Replacing one: shut the old one down for good first,
   then reuse its `index`; the new one pulls before allocating.
 
-> **Not yet HA.** Nodes only learn each other's mappings on the next pull,
-> and every node still allocates its own address for a name it sees first.
-> Until push and the preferred-node rule land, do not run several SQLite DNS
-> nodes in production.
+#### Push, the preferred node and isolation
+When a node issues a new mapping it saves it, then pushes it to every peer in
+parallel over the same kept-alive HTTP connection (`POST /v1/mappings`). A
+received push is never forwarded again; pulls repair anything a push missed,
+and after each pull a node also pushes back whatever that peer lacks. Peers
+check each other's status every 5s, and a peer counts as reachable if it
+answered within the last 15s.
+
+Tailscale asks every configured resolver for a name at once and takes the first
+success, so a DNS node that waits simply loses the race when another can
+answer. DNS uses that so each new name normally gets one address:
+
+1. **Known, replicated mapping:** answered at once.
+2. **New name, this node preferred:** allocate, push, answer on the first
+   peer's acknowledgement or after 100ms.
+3. **New name, another node preferred:** wait up to 150ms for its push, and
+   answer with that address if it arrives. Otherwise do as in 2.
+4. **Isolated** (no peer reachable) **and the name is new or not yet
+   replicated:** wait 250ms, then answer from its own slice. The name keeps
+   that delay until a peer has it.
+
+The preferred node is the highest `hash(name, slice index)` among this node and
+its reachable peers. Views can differ briefly; the worst case is an extra
+address for a name. Concurrent queries for one name share one answer. AAAA and
+other record types for a protected name get an empty answer and never
+allocate.
+
+In a two-node setup the survivor cannot tell "peer down" from "I am
+isolated", so new names take the extra 250ms until the peer returns. Known
+names are unaffected. An isolated node's addresses only work if egress can
+reach that node for PTR; the delay makes clients prefer a connected node but
+cannot fix that case.
 
 Existing SQLite databases are migrated on first start: live rows move to the
 new address-keyed table and the old table is kept as

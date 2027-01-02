@@ -25,6 +25,8 @@ func TestRespondOutcomes(t *testing.T) {
 			return Decision{Outcome: Address, Address: netip.MustParseAddr("100.64.0.1")}
 		case "ordinary.example":
 			return Decision{Outcome: Passthrough}
+		case "nodata.example":
+			return Decision{Outcome: NoData}
 		default:
 			return Decision{Outcome: Unavailable}
 		}
@@ -45,6 +47,8 @@ func TestRespondOutcomes(t *testing.T) {
 		{name: "tag", question: "tag.example", typeCode: TypeA, answers: 1},
 		{name: "passthrough", question: "ordinary.example", typeCode: TypeA, forward: true},
 		{name: "unavailable", question: "down.example", typeCode: TypeA, serverFail: true},
+		{name: "no data for AAAA", question: "nodata.example", typeCode: TypeAAAA, answers: 0},
+		{name: "no data for MX", question: "nodata.example", typeCode: 15, answers: 0},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			response, forward := server.Respond(context.Background(), query(test.question, test.typeCode), source)

@@ -754,7 +754,9 @@ func runDNS(ctx context.Context, c config, transport string, bootstrap bool) {
 	}
 	defer closeStore()
 	if c.Sync != nil {
-		startSync(ctx, c, tailnet, store.(*domain.SliceStore), lease, bootstrap)
+		sliceStore := store.(*domain.SliceStore)
+		syncer := startSync(ctx, c, tailnet, sliceStore, lease, bootstrap)
+		store = &domain.Replicator{Store: sliceStore, Syncer: syncer}
 	}
 	s := &domain.Service{Identity: tailnet.Identity, Gateways: map[string]domain.Gateway{}, Allocations: alloc, Lifecycle: &domain.AllocationLifecycle{Allocator: alloc, Store: store, Lease: lease}}
 	conn, err := tailnet.listenUDP(dnsListenAddress(c.Listen, tailnet.IP))
@@ -786,6 +788,14 @@ func runDNS(ctx context.Context, c config, transport string, bootstrap bool) {
 			if !source.IsValid() {
 				return dnsudp.Decision{Outcome: dnsudp.NoResponse}
 			}
+			if question.Type != dnsudp.TypeA {
+				// AAAA and other types for a protected name get no data and
+				// never allocate.
+				if s.IsProtected(ctx, source, question.Name) {
+					return dnsudp.Decision{Outcome: dnsudp.NoData}
+				}
+				return dnsudp.Decision{Outcome: dnsudp.Passthrough}
+			}
 			ip, outcome := s.DNSAnswer(ctx, source, question.Name)
 			switch outcome {
 			case domain.DNSSynthesized:
@@ -802,7 +812,7 @@ func runDNS(ctx context.Context, c config, transport string, bootstrap bool) {
 // startSync serves this node's mappings to its DNS peers and pulls theirs.
 // A node whose database started empty gets SERVFAIL for new names until its
 // first pull, unless bootstrap marks it as a new cluster's first node.
-func startSync(ctx context.Context, c config, tailnet tailnetTransport, store *domain.SliceStore, lease time.Duration, bootstrap bool) {
+func startSync(ctx context.Context, c config, tailnet tailnetTransport, store *domain.SliceStore, lease time.Duration, bootstrap bool) *domain.Syncer {
 	store.RequireSync()
 	if bootstrap {
 		if err := store.MarkSynced(ctx); err != nil {
@@ -835,6 +845,7 @@ func startSync(ctx context.Context, c config, tailnet tailnetTransport, store *d
 		}
 	}()
 	go syncer.Run(ctx)
+	return syncer
 }
 
 func dnsListenAddress(configured string, ip netip.Addr) string {

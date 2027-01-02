@@ -111,6 +111,8 @@ func (c *syncCluster) openNode(path string, slice Slice, index int) *syncNode {
 		Now:     c.now,
 		Logf:    logs.logf,
 		Peers: func(context.Context) ([]string, error) {
+			c.mu.Lock()
+			defer c.mu.Unlock()
 			var peers []string
 			for _, j := range c.peers[index] {
 				if server := c.nodes[j].server; server != nil {
@@ -131,8 +133,17 @@ func (c *syncCluster) openNode(path string, slice Slice, index int) *syncNode {
 }
 
 func (c *syncCluster) stop(i int) {
-	c.nodes[i].server.Close()
+	server := c.nodes[i].server
+	c.mu.Lock()
 	c.nodes[i].server = nil
+	c.mu.Unlock()
+	server.Close()
+}
+
+func (c *syncCluster) setPeers(i int, peers ...int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.peers[i] = peers
 }
 
 func (c *syncCluster) pull(i int) error { return c.nodes[i].syncer.PullOnce(context.Background()) }
@@ -252,7 +263,10 @@ func TestEmptyDatabaseWaitsForFirstPull(t *testing.T) {
 		t.Fatalf("allocated after a failed pull: %v", err)
 	}
 	// A brand-new cluster: a peer answering with an empty list is enough.
-	c.nodes[1].server = httptest.NewServer(c.nodes[1].syncer)
+	server := httptest.NewServer(c.nodes[1].syncer)
+	c.mu.Lock()
+	c.nodes[1].server = server
+	c.mu.Unlock()
 	if err := c.pull(0); err != nil {
 		t.Fatal(err)
 	}
@@ -412,7 +426,10 @@ func TestSyncServerAcceptsOnlyTaggedPeers(t *testing.T) {
 		{loopbackPeer, http.MethodGet, SyncPath, http.StatusOK},
 		{fakeTags{netip.MustParseAddr("127.0.0.1"): {"tag:dgw-egress"}}, http.MethodGet, SyncPath, http.StatusForbidden},
 		{fakeTags{}, http.MethodGet, SyncPath, http.StatusForbidden},
-		{loopbackPeer, http.MethodPost, SyncPath, http.StatusMethodNotAllowed},
+		{loopbackPeer, http.MethodPut, SyncPath, http.StatusMethodNotAllowed},
+		{loopbackPeer, http.MethodPost, SyncPath, http.StatusBadRequest},
+		{loopbackPeer, http.MethodGet, StatusPath, http.StatusOK},
+		{fakeTags{}, http.MethodGet, StatusPath, http.StatusForbidden},
 		{loopbackPeer, http.MethodGet, "/other", http.StatusNotFound},
 	} {
 		server := httptest.NewServer(&Syncer{Store: store, PeerTag: "tag:dgw-dns", Tags: test.tags})

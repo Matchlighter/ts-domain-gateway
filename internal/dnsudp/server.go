@@ -36,6 +36,8 @@ const (
 	PTR
 	Passthrough
 	Unavailable
+	// NoData answers with no records and no error.
+	NoData
 )
 
 // Decision is the protocol-neutral result of evaluating one DNS question.
@@ -109,6 +111,8 @@ func (s Server) Respond(ctx context.Context, request []byte, source net.Addr) ([
 		return nil, true
 	case Unavailable:
 		return serverFailure(request, end), false
+	case NoData:
+		return addressAnswer(request, end, netip.Addr{}), false
 	}
 	return nil, false
 }
