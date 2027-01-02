@@ -66,9 +66,26 @@ func TestReadmePolicyDomainGrantUsesIPPortPolicy(t *testing.T) {
 		Grants []struct {
 			App map[string]json.RawMessage `json:"app"`
 		}
+		NodeAttrs []struct {
+			App map[string]json.RawMessage `json:"app"`
+		} `json:"nodeAttrs"`
 	}
 	if err := json.Unmarshal(standard, &policy); err != nil {
 		t.Fatal(err)
+	}
+	// The README grant names its gateway; resolve it with the README's own
+	// gateways NodeAttr.
+	var entries []json.RawMessage
+	for _, attr := range policy.NodeAttrs {
+		var values []json.RawMessage
+		if err := json.Unmarshal(attr.App[domain.NodeConfigCapability], &values); err == nil {
+			entries = append(entries, values...)
+		}
+	}
+	merged, _ := json.Marshal(entries)
+	nodeConfig, ok := domain.ConfigFromNodeAttrs(map[string]json.RawMessage{domain.NodeConfigCapability: merged})
+	if !ok || nodeConfig.GatewaysErr != nil || len(nodeConfig.Gateways) == 0 {
+		t.Fatalf("README gateways NodeAttr = %+v, %v", nodeConfig, ok)
 	}
 	prefixes := []netip.Prefix{netip.MustParsePrefix("10.254.0.0/18")}
 	for _, grant := range policy.Grants {
@@ -76,7 +93,7 @@ func TestReadmePolicyDomainGrantUsesIPPortPolicy(t *testing.T) {
 		if !ok {
 			continue
 		}
-		parsed := domain.Parse(map[string]json.RawMessage{domain.Capability: raw})
+		parsed := domain.ResolveGrants(domain.Parse(map[string]json.RawMessage{domain.Capability: raw}), nodeConfig.Gateways)
 		if !domain.Authorize(parsed, prefixes, "example.org", "tcp", 443) {
 			t.Fatal("README ip entry did not authorize its TCP port")
 		}
