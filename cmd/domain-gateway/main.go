@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -510,6 +511,30 @@ func egressGateways(c config, resolver string, systemResolver ...bool) (map[stri
 	return map[string]domain.Gateway{localEgressGatewayKey: {Prefixes: prefixes, Resolver: resolver, SystemResolver: len(systemResolver) != 0 && systemResolver[0]}}, nil
 }
 
+// selfTags returns this node's own tags from the overlay inventory.
+func selfTags(ctx context.Context, overlay platform.Platform) []string {
+	self := overlay.Net.SelfAddr()
+	if !self.IsValid() || overlay.Inventory == nil {
+		return nil
+	}
+	nodes, err := overlay.Inventory.TaggedNodes(ctx)
+	if err != nil {
+		log.Printf("domain-gateway: reading this node's tags: %v; grants naming a gateway will not match here", err)
+		return nil
+	}
+	for _, node := range nodes {
+		if node.Address == self.String() {
+			tags := make([]string, 0, len(node.Tags))
+			for tag := range node.Tags {
+				tags = append(tags, tag)
+			}
+			sort.Strings(tags)
+			return tags
+		}
+	}
+	return nil
+}
+
 // egressUpstreamDNSInterface selects how tsnet reaches an appcap resolver.
 // "auto" follows an active peer subnet route when it contains the resolver IP
 // and otherwise uses the host network. The forced values are useful when both
@@ -699,6 +724,11 @@ func runEgress(ctx context.Context, c config, transport string) {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// Grants that name one of this node's tags as their gateway apply here;
+	// grants with a range still have to match egress.ranges exactly.
+	local := gs[localEgressGatewayKey]
+	local.Names = selfTags(ctx, overlay)
+	gs[localEgressGatewayKey] = local
 	s := &domain.Service{Identity: overlay.Identity, Gateways: gs, ResolverDial: resolverDial, SystemResolver: func(context.Context) (string, error) { return systemUpstream() }, PTRLookup: ptrLookup, PTRLookupFrom: ptrLookupFrom}
 	var check *domain.SelfCheck
 	if settings := c.Egress.SelfCheck; settings.enabled() && overlay.Net.Userspace() {
@@ -762,6 +792,10 @@ func runDNS(ctx context.Context, c config, transport string, bootstrap bool) {
 		}
 		return trust.PTRClient(ctx, source, queried, question.ClientSubnet)
 	}
+	// Grants that name a gateway (its egress tag) allocate from the routes
+	// that tag's nodes advertise, as this node sees them.
+	routes := &domain.RouteDiscovery{Nodes: tailnet.Inventory, Logf: log.Printf}
+	s.GatewayRanges = routes.Ranges
 	conn, err := tailnet.Net.ListenPacket("udp", dnsListenAddress(c.Listen, tailnet.Net.SelfAddr()))
 	if err != nil {
 		log.Fatal(err)

@@ -53,6 +53,10 @@ type Service struct {
 	// PTRLookupFrom, when set, recovers a name for one client and
 	// destination. Egress uses it with per-identity DNS nodes.
 	PTRLookupFrom func(ctx context.Context, client, ip netip.Addr) ([]string, error)
+	// GatewayRanges returns each gateway tag's ranges (learned from its
+	// routes), so grants can name a gateway instead of listing ranges. Nil
+	// means none.
+	GatewayRanges func(context.Context) GatewayRanges
 	// NameLimit caps how many live names one client may create. A wildcard
 	// grant would otherwise let a client create endless names.
 	NameLimit *NameLimit
@@ -94,7 +98,7 @@ func (s *Service) protectedRanges(ctx context.Context, source netip.Addr, name s
 	if err != nil {
 		return "", nil, false
 	}
-	ranges, authorized := RangesForName(Parse(caps), name)
+	ranges, authorized := RangesForName(s.grants(ctx, caps), name)
 	if !authorized {
 		return "", nil, false
 	}
@@ -181,7 +185,7 @@ func (s *Service) Flow(ctx context.Context, source, destination netip.Addr, prot
 	}
 	gateway, ok := s.gatewayForDestination(destination)
 	if ok {
-		gateway, ok = GatewayFor(Parse(caps), gateway, m.Domain, proto, port)
+		gateway, ok = GatewayFor(s.grants(ctx, caps), gateway, m.Domain, proto, port)
 	}
 	if !ok {
 		s.Denied.Add(1)
@@ -209,13 +213,22 @@ func (s *Service) FlowDomain(ctx context.Context, source, destination netip.Addr
 		s.Denied.Add(1)
 		return Gateway{}, false
 	}
-	gateway, ok = GatewayFor(Parse(caps), gateway, name, proto, port)
+	gateway, ok = GatewayFor(s.grants(ctx, caps), gateway, name, proto, port)
 	if !ok {
 		s.Denied.Add(1)
 		return Gateway{}, false
 	}
 	s.Allowed.Add(1)
 	return gateway, true
+}
+
+// grants parses a client's grants and resolves those that name a gateway.
+func (s *Service) grants(ctx context.Context, caps map[string]json.RawMessage) []Grant {
+	var gateways GatewayRanges
+	if s.GatewayRanges != nil {
+		gateways = s.GatewayRanges(ctx)
+	}
+	return ResolveGrants(Parse(caps), gateways)
 }
 
 func (s *Service) gatewayForDestination(destination netip.Addr) (Gateway, bool) {
