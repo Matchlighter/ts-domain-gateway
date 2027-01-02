@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -347,12 +348,14 @@ func TestParseCommandValidatesSlice(t *testing.T) {
 		role, config string
 		ok           bool
 	}{
-		{"dns", `{"slice":{"index":1,"count":4},"database":"sqlite://./dns.db"}`, true},
-		{"dns", `{"slice":{"index":0,"count":1},"database":"postgres://db/dgw"}`, true},
-		{"dns", `{"slice":{"index":1,"count":4},"database":"postgres://db/dgw"}`, false},
-		{"dns", `{"slice":{"index":4,"count":4}}`, false},
-		{"dns", `{"slice":{"index":0,"count":3}}`, false},
-		{"egress", `{"slice":{"index":0,"count":4},"egress":{"ranges":["198.18.0.0/17"]}}`, false},
+		{"dns", `{"dns":{"slice":{"index":1,"count":4},"database":"sqlite://./dns.db"}}`, true},
+		{"dns", `{"dns":{"slice":{"index":0,"count":1},"database":"postgres://db/dgw"}}`, true},
+		{"dns", `{"dns":{"slice":{"index":1,"count":4},"database":"postgres://db/dgw"}}`, false},
+		{"dns", `{"dns":{"slice":{"index":1,"count":4}},"database":"postgres://db/dgw"}`, false},
+		{"dns", `{"dns":{"slice":{"index":4,"count":4}}}`, false},
+		{"dns", `{"dns":{"slice":{"index":0,"count":3}}}`, false},
+		{"dns", `{"slice":{"index":1,"count":4}}`, false},
+		{"egress", `{"dns":{"slice":{"index":0,"count":4}},"egress":{"ranges":["198.18.0.0/17"]}}`, false},
 	} {
 		path := filepath.Join(t.TempDir(), "config.json")
 		if err := os.WriteFile(path, []byte(test.config), 0600); err != nil {
@@ -382,19 +385,21 @@ func TestAllocationStoreUsesSlicesForSQLiteAndMemory(t *testing.T) {
 
 func TestParseCommandValidatesSync(t *testing.T) {
 	slice := `"slice":{"index":1,"count":4}`
+	dns := func(inner string) string { return `{"dns":{` + inner + `}}` }
 	for _, test := range []struct {
 		role, config string
 		args         []string
 		ok           bool
 	}{
-		{"dns", `{` + slice + `,"sync":{"peer_tag":"tag:dgw-dns"}}`, nil, true},
-		{"dns", `{` + slice + `,"sync":{"peer_tag":"tag:dgw-dns","port":9053,"pull_interval":"30s"}}`, []string{"-bootstrap"}, true},
-		{"dns", `{"sync":{"peer_tag":"tag:dgw-dns"}}`, nil, false},
-		{"dns", `{` + slice + `,"sync":{"peer_tag":"dgw-dns"}}`, nil, false},
-		{"dns", `{` + slice + `,"sync":{"peer_tag":"tag:dgw-dns","pull_interval":"soon"}}`, nil, false},
-		{"dns", `{` + slice + `,"sync":{"peer_tag":"tag:dgw-dns"},"database":"postgres://db/dgw"}`, nil, false},
-		{"dns", `{` + slice + `}`, []string{"-bootstrap"}, false},
-		{"egress", `{"sync":{"peer_tag":"tag:dgw-dns"},"egress":{"ranges":["198.18.0.0/17"]}}`, nil, false},
+		{"dns", dns(slice + `,"sync":{"peer_tag":"tag:dgw-dns"}`), nil, true},
+		{"dns", dns(slice + `,"sync":{"peer_tag":"tag:dgw-dns","port":9053,"pull_interval":"30s"}`), []string{"-bootstrap"}, true},
+		{"dns", dns(`"sync":{"peer_tag":"tag:dgw-dns"}`), nil, false},
+		{"dns", dns(slice + `,"sync":{"peer_tag":"dgw-dns"}`), nil, false},
+		{"dns", dns(slice + `,"sync":{"peer_tag":"tag:dgw-dns","pull_interval":"soon"}`), nil, false},
+		{"dns", dns(slice + `,"sync":{"peer_tag":"tag:dgw-dns"},"database":"postgres://db/dgw"`), nil, false},
+		{"dns", dns(slice), []string{"-bootstrap"}, false},
+		{"dns", `{` + slice + `,"sync":{"peer_tag":"tag:dgw-dns"}}`, nil, false},
+		{"egress", `{"dns":{"sync":{"peer_tag":"tag:dgw-dns"}},"egress":{"ranges":["198.18.0.0/17"]}}`, nil, false},
 	} {
 		path := filepath.Join(t.TempDir(), "config.json")
 		if err := os.WriteFile(path, []byte(test.config), 0600); err != nil {
@@ -416,5 +421,53 @@ func TestSyncPullIntervalDefaultsTo15Minutes(t *testing.T) {
 	}
 	if got := (syncConfig{PullInterval: "5m"}).interval(); got != 5*time.Minute {
 		t.Fatalf("configured pull interval = %s", got)
+	}
+}
+
+func TestDNSSectionAndLegacyKeys(t *testing.T) {
+	write := func(config string) string {
+		path := filepath.Join(t.TempDir(), "config.json")
+		if err := os.WriteFile(path, []byte(config), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	cmd, err := parseCommand([]string{"dns", "-config", write(`{"dns":{"listen":"127.0.0.1:5353","database":"sqlite://./a.db","allocation_lease":"1h"}}`)})
+	if err != nil || cmd.Config.Listen != "127.0.0.1:5353" || cmd.Config.Database != "sqlite://./a.db" || cmd.Config.AllocationLease != "1h" {
+		t.Fatalf("dns section: %+v, %v", cmd.Config, err)
+	}
+	cmd, err = parseCommand([]string{"dns", "-config", write(`{"dns_listen":"127.0.0.1:5353","database":"sqlite://./a.db","allocation_lease":"1h"}`)})
+	if err != nil || cmd.Config.Listen != "127.0.0.1:5353" || cmd.Config.Database != "sqlite://./a.db" || cmd.Config.AllocationLease != "1h" {
+		t.Fatalf("legacy keys: %+v, %v", cmd.Config, err)
+	}
+	if _, err := parseCommand([]string{"dns", "-config", write(`{"database":"sqlite://./a.db","dns":{"database":"sqlite://./b.db"}}`)}); err == nil {
+		t.Fatal("a key set in both places was accepted")
+	}
+	cmd, err = parseCommand([]string{"dns", "-config", write(`{"dns":{"database":"sqlite://./a.db"}}`), "-database", "sqlite://./flag.db"})
+	if err != nil || cmd.Config.Database != "sqlite://./flag.db" {
+		t.Fatalf("flag override: %q, %v", cmd.Config.Database, err)
+	}
+}
+
+func TestSliceIndexFlagShareOneConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"dns":{"slice":{"count":4},"sync":{"peer_tag":"tag:dgw-dns"}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for index := 0; index < 4; index++ {
+		cmd, err := parseCommand([]string{"dns", "-config", path, "-slice-index", strconv.Itoa(index)})
+		if err != nil || cmd.Config.Slice.Index != index || cmd.Config.Slice.Count != 4 {
+			t.Fatalf("-slice-index %d: %+v, %v", index, cmd.Config.Slice, err)
+		}
+	}
+	if _, err := parseCommand([]string{"dns", "-config", path, "-slice-index", "4"}); err == nil {
+		t.Fatal("-slice-index past count was accepted")
+	}
+	bare := filepath.Join(t.TempDir(), "bare.json")
+	if err := os.WriteFile(bare, []byte(`{}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parseCommand([]string{"dns", "-config", bare, "-slice-index", "1"}); err == nil {
+		t.Fatal("-slice-index without dns.slice.count was accepted")
 	}
 }
