@@ -84,6 +84,9 @@ func (i TSNetIdentity) TaggedNodes(ctx context.Context) ([]domain.TaggedNode, er
 			if peer.Tags != nil {
 				node.Tags = peer.Tags.AsSlice()
 			}
+			if peer.PrimaryRoutes != nil {
+				node.PrimaryRoutes = peer.PrimaryRoutes.AsSlice()
+			}
 			nodes = append(nodes, node)
 		}
 	}

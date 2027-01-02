@@ -87,10 +87,9 @@ There are three levels:
 
 1. **Pool:** the block you set aside for synthetic IPs, e.g. `198.18.0.0/15`.
    dgw never sees the pool itself; it is only how you plan ranges.
-2. **Gateway ranges:** each egress gets one or more prefixes from the pool,
-   defined once in the `gateways` NodeAttr (or, in the older form, in its
-   `egress.ranges` and each grant's `range`, which must match exactly). DNS
-   reads these from policy, so adding a gateway needs no DNS change.
+2. **Gateway ranges:** each egress gets one or more prefixes from the pool, set
+   in its `egress.ranges` and in the grant's `range` (they must match exactly).
+   DNS learns these from the grants, so adding a gateway needs no DNS change.
 3. **Slices:** each DNS node gets the same share of every gateway range.
    `count` cuts each range into `count` equal sub-prefixes and the node with
    `index` owns sub-prefix number `index`.

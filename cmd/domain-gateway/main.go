@@ -353,7 +353,7 @@ func parseCommand(args []string) (command, error) {
 		}
 	}
 	if args[0] == "egress" {
-		if _, err := pinnedRanges(c); err != nil {
+		if _, err := egressGateways(c, ""); err != nil {
 			return command{}, err
 		}
 		if _, err := egressUpstreamResolverInterface(c); err != nil {
@@ -437,11 +437,9 @@ func egressBackendResolver(c config, nodeConfig domain.NodeConfig) (string, bool
 	return resolver, false, nil
 }
 
-// pinnedRanges parses egress.ranges, the optional local ranges. They are the
-// fallback when no gateways NodeAttr names one of this node's tags.
-func pinnedRanges(c config) ([]netip.Prefix, error) {
-	if c.Egress == nil {
-		return nil, fmt.Errorf("egress requires an egress section")
+func egressGateways(c config, resolver string, systemResolver ...bool) (map[string]domain.Gateway, error) {
+	if c.Egress == nil || len(c.Egress.Ranges) == 0 {
+		return nil, fmt.Errorf("egress requires at least one egress.ranges entry")
 	}
 	prefixes := make([]netip.Prefix, 0, len(c.Egress.Ranges))
 	for _, raw := range c.Egress.Ranges {
@@ -456,51 +454,7 @@ func pinnedRanges(c config) ([]netip.Prefix, error) {
 		}
 		prefixes = append(prefixes, prefix)
 	}
-	return prefixes, nil
-}
-
-// egressGateways builds the egress's single local gateway from its pinned
-// ranges (egress.ranges).
-func egressGateways(c config, resolver string, systemResolver ...bool) (map[string]domain.Gateway, error) {
-	prefixes, err := pinnedRanges(c)
-	if err != nil {
-		return nil, err
-	}
-	if len(prefixes) == 0 {
-		return nil, fmt.Errorf("egress requires at least one egress.ranges entry")
-	}
 	return map[string]domain.Gateway{localEgressGatewayKey: {Prefixes: prefixes, Resolver: resolver, SystemResolver: len(systemResolver) != 0 && systemResolver[0]}}, nil
-}
-
-// egressRanges picks what this egress advertises: the ranges of the gateways
-// named after its tags in the gateways NodeAttr, or else the pinned
-// egress.ranges. Neither is an error.
-func egressRanges(policy domain.GatewayRanges, tags []string, pinned []netip.Prefix) ([]netip.Prefix, string, error) {
-	names, fromPolicy := domain.SelfGateways(policy, tags)
-	switch {
-	case len(fromPolicy) > 0:
-		source := "gateways NodeAttr (" + strings.Join(names, ", ") + ")"
-		if len(pinned) > 0 && !samePrefixes(pinned, fromPolicy) {
-			source += "; egress.ranges differs and is ignored"
-		}
-		return fromPolicy, source, nil
-	case len(pinned) > 0:
-		return pinned, "egress.ranges (no gateways NodeAttr names this node's tags)", nil
-	default:
-		return nil, "", fmt.Errorf("no synthetic ranges: add this node's tag to the gateways NodeAttr, or set egress.ranges")
-	}
-}
-
-func samePrefixes(a, b []netip.Prefix) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }
 
 // selfTags returns this node's own tags from the overlay inventory.
@@ -511,6 +465,7 @@ func selfTags(ctx context.Context, overlay platform.Platform) []string {
 	}
 	nodes, err := overlay.Inventory.TaggedNodes(ctx)
 	if err != nil {
+		log.Printf("domain-gateway: reading this node's tags: %v; grants naming a gateway will not match here", err)
 		return nil
 	}
 	for _, node := range nodes {
@@ -524,38 +479,6 @@ func selfTags(ctx context.Context, overlay platform.Platform) []string {
 		}
 	}
 	return nil
-}
-
-// watchGatewayRanges logs when the policy's ranges for this egress change.
-// Advertised routes only change on restart, so a policy edit never withdraws
-// them by itself.
-func watchGatewayRanges(ctx context.Context, overlay platform.Platform, tags []string, advertised []netip.Prefix) {
-	if overlay.Self == nil {
-		return
-	}
-	var reported string
-	ticker := time.NewTicker(time.Minute)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
-		config, err := overlay.Self.NodeConfig(ctx)
-		if err != nil || config.GatewaysErr != nil {
-			continue
-		}
-		_, ranges := domain.SelfGateways(config.Gateways, tags)
-		if len(ranges) == 0 || samePrefixes(ranges, advertised) {
-			reported = ""
-			continue
-		}
-		if now := fmt.Sprint(ranges); now != reported {
-			log.Printf("domain-gateway: WARNING: the gateways NodeAttr now gives this egress %v but it advertises %v; restart egress to apply", ranges, advertised)
-			reported = now
-		}
-	}
 }
 
 // egressUpstreamDNSInterface selects how tsnet reaches an appcap resolver.
@@ -737,23 +660,15 @@ func runEgress(ctx context.Context, c config, transport string) {
 		ptrLookup = newPTRResolver(staticPTREndpoints(dnsResolvers), ptrDial).Lookup
 	}
 	// Unset on the host network leaves PTRLookup nil: the host's resolver.
-	pinned, err := pinnedRanges(c)
+	gs, err := egressGateways(c, backendResolver, systemResolver)
 	if err != nil {
 		log.Fatal(err)
 	}
-	if overlay.NodeConfig.GatewaysErr != nil {
-		log.Printf("domain-gateway: ERROR: gateways NodeAttr ignored: %v", overlay.NodeConfig.GatewaysErr)
-	}
-	tags := selfTags(ctx, overlay)
-	prefixes, source, err := egressRanges(overlay.NodeConfig.Gateways, tags, pinned)
-	if err != nil {
-		log.Fatal(err)
-	}
-	log.Printf("domain-gateway: egress advertises %v from %s", prefixes, source)
-	go watchGatewayRanges(ctx, overlay, tags, prefixes)
-	// Names lets grants that name one of this node's tags as their gateway
-	// apply here; grants with a range still have to match it exactly.
-	gs := map[string]domain.Gateway{localEgressGatewayKey: {Prefixes: prefixes, Names: tags, Resolver: backendResolver, SystemResolver: systemResolver}}
+	// Grants that name one of this node's tags as their gateway apply here;
+	// grants with a range still have to match egress.ranges exactly.
+	local := gs[localEgressGatewayKey]
+	local.Names = selfTags(ctx, overlay)
+	gs[localEgressGatewayKey] = local
 	s := &domain.Service{Identity: overlay.Identity, Gateways: gs, ResolverDial: resolverDial, SystemResolver: func(context.Context) (string, error) { return systemUpstream() }, PTRLookup: ptrLookup}
 	var check *domain.SelfCheck
 	if settings := c.Egress.SelfCheck; settings.enabled() && overlay.Net.Userspace() {
@@ -768,6 +683,10 @@ func runEgress(ctx context.Context, c config, transport string) {
 			name = settings.Name
 		}
 		check = &domain.SelfCheck{Check: domain.ResolverCheck(backend, checkDial, name), Interval: settings.interval()}
+	}
+	prefixes := make([]netip.Prefix, 0)
+	for _, gateway := range gs {
+		prefixes = append(prefixes, gateway.Prefixes...)
 	}
 	handle := func(conn net.Conn, src, dst netip.AddrPort) { s.ProxyTCP(ctx, conn, src, dst) }
 	if err := overlay.Net.ServeSynthetic(ctx, prefixes, handle, check); err != nil && err != context.Canceled {
@@ -803,13 +722,10 @@ func runDNS(ctx context.Context, c config, transport string, bootstrap bool) {
 		store = &domain.Replicator{Store: sliceStore, Syncer: syncer}
 	}
 	s := &domain.Service{Identity: tailnet.Identity, Gateways: map[string]domain.Gateway{}, Allocations: alloc, Lifecycle: &domain.AllocationLifecycle{Allocator: alloc, Store: store, Lease: lease}, NameLimit: nameLimit(c)}
-	if tailnet.NodeConfig.GatewaysErr != nil {
-		log.Printf("domain-gateway: ERROR: gateways NodeAttr ignored: %v", tailnet.NodeConfig.GatewaysErr)
-	}
-	if tailnet.Self != nil {
-		gateways := &domain.GatewayCache{Source: tailnet.Self, Logf: log.Printf}
-		s.GatewayRanges = gateways.Ranges
-	}
+	// Grants that name a gateway (its egress tag) allocate from the routes
+	// that tag's nodes advertise, as this node sees them.
+	routes := &domain.RouteDiscovery{Nodes: tailnet.Inventory, Logf: log.Printf}
+	s.GatewayRanges = routes.Ranges
 	conn, err := tailnet.Net.ListenPacket("udp", dnsListenAddress(c.Listen, tailnet.Net.SelfAddr()))
 	if err != nil {
 		log.Fatal(err)

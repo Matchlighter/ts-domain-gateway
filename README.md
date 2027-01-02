@@ -25,13 +25,9 @@ They guys at Tailscale are _smart_ - they made a policy engine that is extensibl
             "app": {
                 "matchlighter.net/domain-gateway": [
                     {
-                        // The gateway that serves these domains: its egress tag, defined
-                        // once in the "gateways" NodeAttr below. Lookups map to a
-                        // Synthetic-IP in that gateway's ranges.
-                        "gateway": "tag:dgw-egress-1",
-                        // Older form, still supported: list the ranges instead. They must
-                        // exactly match what the egress advertises.
-                        // "range": ["10.254.0.0/18"],
+                        // Specify a range of Synthetic-IPs to which lookups should be mapped.
+                        // Must exactly match the subnet advertised by the egress instance's `egress.ranges`.
+                        "range": ["10.254.0.0/18"],
 
                         // Optional resolver for every resource in this grant. It must be
                         // a concrete host[:port] endpoint (port defaults to 53), or "system".
@@ -102,18 +98,6 @@ They guys at Tailscale are _smart_ - they made a policy engine that is extensibl
                 }]
             }
         },
-        {
-            // Each gateway's synthetic ranges, defined once: one attr per
-            // gateway, "...gateway:<egress tag>=<range>[,<range>...]". Target
-            // every DNS node and every egress node. An egress advertises the
-            // ranges of the gateways named after its own tags; DNS allocates
-            // from them for grants that name the gateway.
-            "target": ["tag:dgw-dns", "tag:dgw-egress-1", "tag:dgw-egress-2"],
-            "attr": [
-                "matchlighter.net/domain-gateway/gateway:tag:dgw-egress-1=10.254.0.0/18",
-                "matchlighter.net/domain-gateway/gateway:tag:dgw-egress-2=10.254.64.0/18"
-            ]
-        },
     ]
 }
 
@@ -174,13 +158,12 @@ They guys at Tailscale are _smart_ - they made a policy engine that is extensibl
   // it uses the host network. Set tailnet or host to force that path.
   "upstream_resolver_interface": "auto",
 
-  // Required only by the egress role. (Only include in the Egress config)
+  // Required only by the egress role. This local assignment drives flow
+  // enforcement and tsnet route advertisement. In tailscaled mode, advertise
+  // the same ranges with tailscaled and redirect their TCP traffic above.
+  // (Only include in the Egress config)
   "egress": {
-    // Optional pinned ranges, used only when the "gateways" NodeAttr names
-    // none of this node's tags. Either way, the chosen ranges drive flow
-    // enforcement and tsnet route advertisement. In tailscaled mode, advertise
-    // the same ranges with tailscaled and redirect their TCP traffic above.
-    // "ranges": ["10.254.0.0/18"],
+    "ranges": ["10.254.0.0/18"],
 
     // DNS nodes that egress asks to turn a synthetic IP back into its domain
     // (PTR). A string or a list; each entry is one of:
@@ -225,45 +208,6 @@ They guys at Tailscale are _smart_ - they made a policy engine that is extensibl
   },
 }
 ```
-
-### Gateways
-A grant can name its gateway (`"gateway": "tag:dgw-egress-1"`) instead of
-repeating ranges, with each gateway's ranges defined once in a NodeAttr (see
-the policy above). The gateway's name is its egress tag, the same tag as the
-network grant's `via`.
-
-Two NodeAttr forms define gateways, and they may be mixed:
-
-- **`attr` strings** (shown above): works with released Headscale, which
-  delivers key-only attrs but not valued `app` NodeAttrs.
-- **`app` payload**, for Headscale builds with valued NodeAttrs and for
-  Tailscale: `{"gateways": {"tag:dgw-egress-1": {"range": ["10.254.0.0/18"]}}}`.
-  Released Headscale (through v0.30.0-beta.1) rejects a policy that has an
-  `app` block in `nodeAttrs`, and that includes the `upstreamDNS` example
-  above.
-
-- **Egress** advertises the ranges of the gateways named after its own tags,
-  as read at startup, and logs them. Without a matching gateway it uses
-  `egress.ranges`; with neither it refuses to start. A grant naming one of the
-  egress's tags applies there; a grant with `range` still has to match
-  exactly.
-- **DNS** reads the map live (every 5s) and allocates from the named
-  gateway's ranges. A grant naming a gateway DNS does not know gets
-  passthrough.
-- **Safety:** an invalid `gateways` map is ignored and logged, and DNS keeps
-  the last good one. Egress never changes its advertised routes while
-  running: after a range change it logs a warning, and a restart applies it.
-  A bad edit therefore cannot withdraw routes by itself.
-- Ranges in the map must be IPv4 and may not overlap, within a gateway or
-  across gateways. Changing a gateway's ranges gives its names new addresses,
-  as changing a grant's `range` does today. Append new ranges at the end: DNS
-  fills earlier ones first.
-- **Still manual:** the network grant's `dst` and Headscale route approval
-  name the ranges too. Those are Headscale's, not dgw's.
-- **Migration:** nothing breaks. Grants with `range` work as before, also if
-  they still carry an old `gateway` field, which is then ignored. To move, add
-  the `gateways` NodeAttr, replace each grant's `range` with `gateway`, and
-  drop `egress.ranges` (or keep it as a fallback).
 
 ### PTR lookup
 Egress is stateless: for each new connection it asks the DNS nodes which domain

@@ -2,6 +2,7 @@ package domain
 
 import (
 	"context"
+	"net/netip"
 	"strings"
 )
 
@@ -11,6 +12,9 @@ type TaggedNode struct {
 	// Online is the control plane's view, which can lag. This node itself is
 	// always online.
 	Online bool
+	// PrimaryRoutes are the subnet routes this node serves, as far as the
+	// control plane shows them to us.
+	PrimaryRoutes []netip.Prefix
 }
 
 // TaggedNodeSource supplies the current tailnet node inventory. It is kept

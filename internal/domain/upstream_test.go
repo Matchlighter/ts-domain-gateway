@@ -7,18 +7,9 @@ import (
 	"testing"
 )
 
-func TestNodeAttrGatewayRanges(t *testing.T) {
-	got, ok := ConfigFromNodeAttrs(map[string]json.RawMessage{NodeConfigCapability: json.RawMessage(`[
-		{"upstreamDNS":"192.0.2.53"},
-		{"gateways":{"tag:home":{"range":["10.254.0.0/30"]}}},
-		{"gateways":{"tag:work":{"range":["10.254.1.0/24","10.254.2.0/24"]},"tag:home":{"range":["10.254.0.0/30"]}}}
-	]`)})
-	if !ok || got.GatewaysErr != nil || got.UpstreamDNS != "192.0.2.53:53" || len(got.Gateways) != 2 || len(got.Gateways["tag:work"]) != 2 {
-		t.Fatalf("config = %#v, ok = %v", got, ok)
-	}
-	only, ok := ConfigFromNodeAttrs(map[string]json.RawMessage{NodeConfigCapability: json.RawMessage(`[{"gateways":{"tag:home":{"range":["10.254.0.0/30"]}}}]`)})
-	if !ok || only.UpstreamDNS != "system" || only.HasUpstreamDNS || len(only.Gateways) != 1 {
-		t.Fatalf("gateways-only config = %#v, ok = %v", only, ok)
+func TestNodeAttrRejectsGatewayRanges(t *testing.T) {
+	if _, ok := ConfigFromNodeAttrs(map[string]json.RawMessage{NodeConfigCapability: json.RawMessage(`[{"upstreamDNS":"system","gateways":{"tag:home":{"range":["10.254.0.0/30"]}}}]`)}); ok {
+		t.Fatal("accepted removed gateway ranges")
 	}
 }
 
@@ -49,16 +40,9 @@ func TestNodeAttrsRejectInvalidDuplicateAndOverlappingRanges(t *testing.T) {
 		`[{"upstreamDNS":"system","gateways":{"tag:home":{"range":["10.254.0.0/24"]},"tag:work":{"range":["10.254.0.128/25"]}}}]`,
 		`[{"upstreamDNS":"system","gateways":{"tag:home":{"range":["not-a-prefix"]}}}]`,
 	}
-	tests = append(tests,
-		`[{"gateways":{"home":{"range":["10.254.0.0/24"]}}}]`,
-		`[{"gateways":{"tag:home":{"range":["10.254.0.0/24"]}}},{"gateways":{"tag:home":{"range":["10.254.1.0/24"]}}}]`,
-		`[{"gateways":{"tag:home":{"range":[]}}}]`,
-	)
 	for _, raw := range tests {
-		got, ok := ConfigFromNodeAttrs(map[string]json.RawMessage{NodeConfigCapability: json.RawMessage(raw)})
-		// A bad gateways map is dropped but keeps the resolver.
-		if !ok || got.GatewaysErr == nil || got.Gateways != nil || got.UpstreamDNS != "system" {
-			t.Fatalf("ambiguous gateway configuration %s = %#v, %v", raw, got, ok)
+		if _, ok := ConfigFromNodeAttrs(map[string]json.RawMessage{NodeConfigCapability: json.RawMessage(raw)}); ok {
+			t.Fatalf("accepted ambiguous gateway configuration: %s", raw)
 		}
 	}
 }
@@ -152,35 +136,6 @@ func TestProxyUpstreamIsNodeAttrOnly(t *testing.T) {
 	} {
 		if grants := Parse(map[string]json.RawMessage{Capability: json.RawMessage(raw)}); len(grants) != 0 {
 			t.Errorf("accepted proxied grant resolver: %s", raw)
-		}
-	}
-}
-
-func TestNodeAttrGatewayStringAttrs(t *testing.T) {
-	caps := map[string]json.RawMessage{
-		GatewayAttrPrefix + "tag:dgw-egress-1=10.254.0.0/18,10.254.64.0/18": nil,
-		GatewayAttrPrefix + "tag:dgw-egress-2=10.254.128.0/18":              nil,
-	}
-	got, ok := ConfigFromNodeAttrs(caps)
-	first := got.Gateways["tag:dgw-egress-1"]
-	if !ok || got.GatewaysErr != nil || got.UpstreamDNS != "system" || len(got.Gateways) != 2 || len(first) != 2 || first[1] != netip.MustParsePrefix("10.254.64.0/18") {
-		t.Fatalf("string attrs = %#v, %v", got, ok)
-	}
-	// Both forms together merge, and must agree.
-	caps[NodeConfigCapability] = json.RawMessage(`[{"upstreamDNS":"192.0.2.53","gateways":{"tag:dgw-egress-2":{"range":["10.254.128.0/18"]}}}]`)
-	if got, ok := ConfigFromNodeAttrs(caps); !ok || got.GatewaysErr != nil || len(got.Gateways) != 2 || got.UpstreamDNS != "192.0.2.53:53" {
-		t.Fatalf("both forms = %#v, %v", got, ok)
-	}
-	for _, bad := range []string{"tag:dgw-egress-1", "tag:dgw-egress-1=", "tag:dgw-egress-1=10.254.0.1/18", "dgw-egress-1=10.254.0.0/18", "tag:dgw-egress-3=10.254.0.0/19"} {
-		caps := map[string]json.RawMessage{
-			GatewayAttrPrefix + "tag:dgw-egress-1=10.254.0.0/18": nil,
-			GatewayAttrPrefix + bad:                              nil,
-		}
-		if bad == "tag:dgw-egress-1" || bad == "tag:dgw-egress-1=" || bad == "tag:dgw-egress-1=10.254.0.1/18" {
-			caps = map[string]json.RawMessage{GatewayAttrPrefix + bad: nil}
-		}
-		if got, _ := ConfigFromNodeAttrs(caps); got.GatewaysErr == nil {
-			t.Fatalf("accepted gateway attr %q: %#v", bad, got)
 		}
 	}
 }

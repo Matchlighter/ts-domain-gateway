@@ -30,47 +30,27 @@ func NormalizeDNSUpstream(upstream string) (string, bool) {
 type NodeConfig struct {
 	UpstreamDNS    string `json:"upstreamDNS"`
 	HasUpstreamDNS bool   `json:"-"`
-	// Gateways maps a gateway name (its egress tag) to its synthetic
-	// ranges. Grants can name a gateway instead of repeating its ranges.
-	Gateways GatewayRanges `json:"-"`
-	// GatewaysErr is why a gateways entry was ignored. It does not affect
-	// UpstreamDNS.
-	GatewaysErr error `json:"-"`
 }
 
-// ConfigFromNodeAttrs reads the NodeAttr application payloads: each may set
-// upstreamDNS, gateways, or both. An invalid upstreamDNS invalidates the
-// config; an invalid gateways map is only dropped, with GatewaysErr set, so it
-// cannot take the resolver with it.
+// ConfigFromNodeAttrs accepts typed resolver configuration. Gateway ranges
+// belong to the egress configuration and the policy grants, not NodeAttrs.
 func ConfigFromNodeAttrs(caps map[string]json.RawMessage) (NodeConfig, bool) {
-	gatewayAttrs := gatewayAttrEntries(caps)
 	raw, ok := caps[NodeConfigCapability]
 	if !ok {
-		result := NodeConfig{UpstreamDNS: "system"}
-		if len(gatewayAttrs) > 0 {
-			result.Gateways, result.GatewaysErr = parseGatewayRanges(gatewayAttrs)
-		}
-		return result, true
+		return NodeConfig{UpstreamDNS: "system"}, true
 	}
 	var values []json.RawMessage
 	if json.Unmarshal(raw, &values) != nil || len(values) == 0 {
 		return NodeConfig{}, false
 	}
 	result := NodeConfig{}
-	var gatewayEntries []json.RawMessage
 	for _, raw := range values {
 		var config struct {
 			UpstreamDNS string          `json:"upstreamDNS"`
 			Gateways    json.RawMessage `json:"gateways"`
 		}
-		if json.Unmarshal(raw, &config) != nil || (config.UpstreamDNS == "" && config.Gateways == nil) {
+		if json.Unmarshal(raw, &config) != nil || config.UpstreamDNS == "" || config.Gateways != nil {
 			return NodeConfig{}, false
-		}
-		if config.Gateways != nil {
-			gatewayEntries = append(gatewayEntries, config.Gateways)
-		}
-		if config.UpstreamDNS == "" {
-			continue
 		}
 		resolver, valid := NormalizeDNSUpstream(config.UpstreamDNS)
 		if !valid {
@@ -81,13 +61,6 @@ func ConfigFromNodeAttrs(caps map[string]json.RawMessage) (NodeConfig, bool) {
 		}
 		result.UpstreamDNS = resolver
 		result.HasUpstreamDNS = true
-	}
-	if result.UpstreamDNS == "" {
-		result.UpstreamDNS = "system"
-	}
-	gatewayEntries = append(gatewayEntries, gatewayAttrs...)
-	if len(gatewayEntries) > 0 {
-		result.Gateways, result.GatewaysErr = parseGatewayRanges(gatewayEntries)
 	}
 	return result, true
 }

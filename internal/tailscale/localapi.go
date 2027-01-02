@@ -183,10 +183,11 @@ func (l *LocalAPI) DNSConfig(ctx context.Context) (*domain.TailnetDNS, error) {
 }
 
 type statusNode struct {
-	TailscaleIPs []netip.Addr `json:"TailscaleIPs"`
-	Tags         []string     `json:"Tags"`
-	Online       bool         `json:"Online"`
-	CapMap       map[string]json.RawMessage
+	TailscaleIPs  []netip.Addr   `json:"TailscaleIPs"`
+	Tags          []string       `json:"Tags"`
+	Online        bool           `json:"Online"`
+	PrimaryRoutes []netip.Prefix `json:"PrimaryRoutes"`
+	CapMap        map[string]json.RawMessage
 }
 
 func taggedNodes(nodes []statusNode) []domain.TaggedNode {
@@ -201,7 +202,7 @@ func taggedNodes(nodes []statusNode) []domain.TaggedNode {
 		}
 		for _, address := range node.TailscaleIPs {
 			if address.Is4() {
-				result = append(result, domain.TaggedNode{Address: address.String(), Tags: tags, Online: node.Online})
+				result = append(result, domain.TaggedNode{Address: address.String(), Tags: tags, Online: node.Online, PrimaryRoutes: node.PrimaryRoutes})
 			}
 		}
 	}
