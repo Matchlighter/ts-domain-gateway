@@ -11,7 +11,7 @@ node:
 | Who issues an address | Any node, from the whole range | Each node only from its own slice |
 | How nodes agree | Database unique constraints | Slices never overlap; push on allocate, pull every 15m |
 | What must stay up | PostgreSQL (and its own HA) | Nothing shared; any one DNS node is enough |
-| Config | `database: postgres://...` | `database: sqlite://...`, `slice`, `sync` |
+| Config | `dns.database: postgres://...` | `dns.database: sqlite://...`, `dns.slice`, `dns.sync` |
 | Per-node settings | None, all nodes identical | A unique `slice.index` per node |
 | Not allowed with it | `slice.count > 1`, `sync` | A shared database |
 
@@ -29,7 +29,9 @@ another node allocated.
 ```jsonc
 // dns-a.json and dns-b.json: identical
 {
-  "database": "postgres://domain_gateway:secret@db.example:5432/domain_gateway?sslmode=require",
+  "dns": {
+    "database": "postgres://domain_gateway:secret@db.example:5432/domain_gateway?sslmode=require"
+  },
   "upstream_resolver": "system",
   "tsnet": { "dir": "/var/lib/domain-gateway/tsnet", "hostname": "dgw-dns-a", "tags": ["tag:dgw-dns"] }
 }
@@ -50,13 +52,15 @@ every synthetic range, and shares mappings with its peers. No shared service
 has to stay up.
 
 ```jsonc
-// dns-0.json (the other nodes differ only in "index" and hostname)
+// dns.json: one file for every DNS node; each passes its own -slice-index
 {
-  "database": "sqlite:///var/lib/domain-gateway/dgw.db",
-  "slice": { "index": 0, "count": 4 },
-  "sync": { "peer_tag": "tag:dgw-dns" },   // port 8053, pull_interval 15m by default
+  "dns": {
+    "database": "sqlite:///var/lib/domain-gateway/dgw.db",
+    "slice": { "count": 4 },                 // index from -slice-index
+    "sync": { "peer_tag": "tag:dgw-dns" }    // port 8053, pull_interval 15m by default
+  },
   "upstream_resolver": "system",
-  "tsnet": { "dir": "/var/lib/domain-gateway/tsnet", "hostname": "dgw-dns-0", "tags": ["tag:dgw-dns"] }
+  "tsnet": { "dir": "/var/lib/domain-gateway/tsnet", "tags": ["tag:dgw-dns"] }   // hostname: -tsnet-hostname
 }
 ```
 
@@ -69,8 +73,8 @@ The policy also needs peers to reach each other:
 Start a brand-new cluster's very first node once with `-bootstrap`:
 
 ```shell
-domain-gateway dns -config ./dns-0.json -bootstrap   # first node, first start only
-domain-gateway dns -config ./dns-1.json              # every other start
+domain-gateway dns -config ./dns.json -slice-index 0 -tsnet-hostname dgw-dns-0 -bootstrap   # first node, first start only
+domain-gateway dns -config ./dns.json -slice-index 1 -tsnet-hostname dgw-dns-1              # every other node and start
 ```
 
 `slice` without `sync` also works: nodes never clash, but each node only knows
@@ -98,7 +102,9 @@ slice       = range prefix length + log2(count)
 
 `count` is a power of two and the same on every DNS node. Pick the most DNS
 nodes you ever expect, rounded up: a spare index costs only its share of
-addresses. `index` is unique per node, from `0` to `count - 1`.
+addresses. `index` is unique per node, from `0` to `count - 1`. Set it as
+`dns.slice.index` or with `-slice-index N`, which overrides the file, so every
+DNS node can share one config file.
 
 **Worked example.** Gateway range `10.254.0.0/18` (16384 addresses), `count: 4`:
 

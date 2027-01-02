@@ -107,38 +107,44 @@ They guys at Tailscale are _smart_ - they made a policy engine that is extensibl
 
 ```jsonc
 {
-  // Optional explicit bind address for DNS. Empty binds UDP 53 on the chosen
-  // Tailscale address, which is the usual and safest setting.
-  // "dns_listen": "",
-
   // Local listener for tailscaled egress transparent interception.
   // "gateway_listen": "0.0.0.0:15001",
 
   // Unix LocalAPI socket used only with -mode tailscaled.
   // "tailscaled_socket": "/var/run/tailscale/tailscaled.sock",
 
-  // DNS allocation storage, created automatically. SQLite (or no database,
-  // for memory only) is this DNS node's own state; see docs/high-availability.md. A
-  // PostgreSQL URL is instead shared by every DNS replica.
-  // "database": "postgres://domain_gateway:secret@db.example:5432/domain_gateway?sslmode=require",
-  "database": "sqlite://./dgw.db",
+  // DNS role only (like "egress" for the egress role).
+  "dns": {
+    // Optional explicit bind address for DNS. Empty binds UDP 53 on the
+    // chosen Tailscale address, which is the usual and safest setting.
+    // "listen": "",
 
-  // DNS role only. How long a mapping lives without being queried (default
-  // 720h, 30 days). A and PTR queries both count; synthetic answers use a
-  // 60s TTL.
-  // "allocation_lease": "720h",
+    // Allocation storage, created automatically. SQLite (or no database, for
+    // memory only) is this DNS node's own state; see
+    // docs/high-availability.md. A PostgreSQL URL is instead shared by every
+    // DNS replica.
+    // "database": "postgres://domain_gateway:secret@db.example:5432/domain_gateway?sslmode=require",
+    "database": "sqlite://./dgw.db",
 
-  // DNS role only. Most new names one client may create that are still live
-  // (default 5000; negative turns the cap off). Stops a wildcard grant from
-  // creating endless names.
-  // "max_names_per_client": 5000,
+    // How long a mapping lives without being queried (default 720h, 30
+    // days). A and PTR queries both count; synthetic answers use a 60s TTL.
+    // "allocation_lease": "720h",
 
-  // DNS role only. This node's share of every synthetic range; see docs/high-availability.md.
-  // Omit for a single DNS node.
-  // "slice": { "index": 0, "count": 4 },
+    // Most new names one client may create that are still live (default
+    // 5000; negative turns the cap off). Stops a wildcard grant from creating
+    // endless names.
+    // "max_names_per_client": 5000,
 
-  // DNS role only. Share mappings with the other DNS nodes; see docs/high-availability.md.
-  // "sync": { "peer_tag": "tag:dgw-dns", "port": 8053, "pull_interval": "15m" },
+    // This node's share of every synthetic range; see
+    // docs/high-availability.md. Omit for a single DNS node. -slice-index N
+    // overrides index, so DNS nodes can share one config file.
+    // "slice": { "index": 0, "count": 4 },
+
+    // Share mappings with the other DNS nodes; see docs/high-availability.md.
+    // "sync": { "peer_tag": "tag:dgw-dns", "port": 8053, "pull_interval": "15m" }
+  },
+  // The older top-level "dns_listen", "database" and "allocation_lease" still
+  // work, but not alongside the same key in "dns".
 
   // Fallback resolver for both roles: host[:port] (port defaults to 53), or
   // "system" for the host's non-Tailscale resolver. Precedence is
@@ -277,8 +283,8 @@ Run several DNS nodes in one of two ways, both covered in
   allocates from the whole range. PostgreSQL must stay up.
 - **Own SQLite, slices and sync:** each node keeps its own `sqlite://` file,
   issues addresses only from its own slice of every range
-  (`slice: {index, count}`), and pushes and pulls mappings with its peers
-  (`sync`). Nothing shared has to stay up.
+  (`dns.slice`, index optionally from `-slice-index`), and pushes and pulls
+  mappings with its peers (`dns.sync`). Nothing shared has to stay up.
 
 Existing SQLite databases are migrated on first start: live rows move to the
 new address-keyed table and the old table is kept as
