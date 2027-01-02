@@ -32,6 +32,7 @@ type config struct {
 	UpstreamResolver          string        `json:"upstream_resolver"`
 	UpstreamResolverInterface string        `json:"upstream_resolver_interface"`
 	Egress                    *egressConfig `json:"egress"`
+	Slice                     *domain.Slice `json:"slice"`
 	TSNet                     tsnetConfig   `json:"tsnet"`
 }
 
@@ -170,6 +171,17 @@ func parseCommand(args []string) (command, error) {
 	}
 	if args[0] == "dns" && c.Egress != nil {
 		return command{}, fmt.Errorf("egress assignment is only valid for the egress role")
+	}
+	if c.Slice != nil {
+		if args[0] != "dns" {
+			return command{}, fmt.Errorf("slice is only valid for the dns role")
+		}
+		if err := c.Slice.Validate(); err != nil {
+			return command{}, err
+		}
+		if strings.HasPrefix(c.Database, "postgres:") && c.Slice.Count > 1 {
+			return command{}, fmt.Errorf("slice needs each DNS node's own sqlite:// database, not a shared PostgreSQL one")
+		}
 	}
 	if args[0] == "dns" && c.UpstreamResolver != "" {
 		if _, ok := domain.NormalizeDNSUpstream(c.UpstreamResolver); !ok {
@@ -592,17 +604,15 @@ func runDNS(ctx context.Context, c config, transport string) {
 		log.Fatal(err)
 	}
 	alloc := domain.NewAllocator()
-	store, closeStore, err := allocationStore(ctx, c)
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer closeStore()
-	// SQL rows are intentionally loaded lazily: the store checks their lease on
-	// every cache miss, so startup cannot resurrect an expired mapping.
 	lease := time.Hour
 	if c.AllocationLease != "" {
 		lease, _ = time.ParseDuration(c.AllocationLease)
 	}
+	store, closeStore, err := allocationStore(ctx, c, lease)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer closeStore()
 	s := &domain.Service{Identity: tailnet.Identity, Gateways: map[string]domain.Gateway{}, Allocations: alloc, Lifecycle: &domain.AllocationLifecycle{Allocator: alloc, Store: store, Lease: lease}}
 	conn, err := tailnet.listenUDP(dnsListenAddress(c.Listen, tailnet.IP))
 	if err != nil {
@@ -653,15 +663,26 @@ func dnsListenAddress(configured string, ip netip.Addr) string {
 	return net.JoinHostPort(ip.String(), "53")
 }
 
-func allocationStore(ctx context.Context, c config) (domain.AllocationStore, func(), error) {
-	if c.Database != "" {
+// allocationStore opens the DNS role's allocation state. SQLite, or no
+// database at all, gives each node its own state and slice; PostgreSQL keeps
+// the shared-database store.
+func allocationStore(ctx context.Context, c config, lease time.Duration) (domain.AllocationStore, func(), error) {
+	if strings.HasPrefix(c.Database, "postgres:") {
 		store, err := domain.OpenAllocationStore(ctx, c.Database)
 		if err != nil {
 			return nil, func() {}, err
 		}
 		return store, func() { _ = store.Close() }, nil
 	}
-	return nil, func() {}, nil
+	var slice domain.Slice
+	if c.Slice != nil {
+		slice = *c.Slice
+	}
+	store, err := domain.OpenSliceStore(ctx, c.Database, domain.SliceStoreOptions{Slice: slice, Lease: lease})
+	if err != nil {
+		return nil, func() {}, err
+	}
+	return store, func() { _ = store.Close() }, nil
 }
 
 func systemUpstream() (string, error) {
