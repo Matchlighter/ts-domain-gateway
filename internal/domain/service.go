@@ -3,6 +3,7 @@ package domain
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
@@ -10,6 +11,8 @@ import (
 	"sort"
 	"sync/atomic"
 	"time"
+
+	"tailscale.com/tailcfg"
 )
 
 type Identity interface {
@@ -147,7 +150,9 @@ func (l *LocalAPI) TaggedNodes(ctx context.Context) ([]TaggedNode, error) {
 		return nil, err
 	}
 	nodes := make([]statusNode, 0, len(status.Peer)+1)
-	nodes = append(nodes, status.Self)
+	self := status.Self
+	self.Online = true
+	nodes = append(nodes, self)
 	for _, node := range status.Peer {
 		if node != nil {
 			nodes = append(nodes, *node)
@@ -156,9 +161,31 @@ func (l *LocalAPI) TaggedNodes(ctx context.Context) ([]TaggedNode, error) {
 	return taggedNodes(nodes), nil
 }
 
+// DNSConfig reads the DNS settings the control plane pushed to tailscaled.
+func (l *LocalAPI) DNSConfig(ctx context.Context) (*tailcfg.DNSConfig, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://local-tailscaled/localapi/v0/dns-config", nil)
+	if err != nil {
+		return nil, err
+	}
+	res, err := l.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("tailscaled dns-config: %s", res.Status)
+	}
+	var config tailcfg.DNSConfig
+	if err := json.NewDecoder(res.Body).Decode(&config); err != nil {
+		return nil, fmt.Errorf("tailscaled dns-config: %w", err)
+	}
+	return &config, nil
+}
+
 type statusNode struct {
 	TailscaleIPs []netip.Addr `json:"TailscaleIPs"`
 	Tags         []string     `json:"Tags"`
+	Online       bool         `json:"Online"`
 	CapMap       map[string]json.RawMessage
 }
 
@@ -174,7 +201,7 @@ func taggedNodes(nodes []statusNode) []TaggedNode {
 		}
 		for _, address := range node.TailscaleIPs {
 			if address.Is4() {
-				result = append(result, TaggedNode{Address: address.String(), Tags: tags})
+				result = append(result, TaggedNode{Address: address.String(), Tags: tags, Online: node.Online})
 			}
 		}
 	}
