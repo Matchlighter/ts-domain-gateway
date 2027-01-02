@@ -16,6 +16,7 @@ type tailnetTransport struct {
 	Identity      domain.Identity
 	Nodes         domain.TaggedNodeSource
 	DNS           domain.DNSConfigSource
+	Tags          domain.NodeTagSource
 	NodeConfig    domain.NodeConfig
 	NodeConfigErr error
 	IP            netip.Addr
@@ -26,7 +27,7 @@ type tailnetTransport struct {
 func openTailnetTransport(ctx context.Context, c config, mode string, needIP bool) (tailnetTransport, error) {
 	if mode == "tailscaled" {
 		api := domain.NewLocalAPI(c.TailscaledSocket)
-		transport := tailnetTransport{Identity: api, Nodes: api, DNS: api}
+		transport := tailnetTransport{Identity: api, Nodes: api, DNS: api, Tags: api}
 		transport.NodeConfig, transport.NodeConfigErr = api.NodeConfig(ctx)
 		if needIP {
 			ip, err := api.TailscaleIP(ctx)
@@ -47,7 +48,7 @@ func openTailnetTransport(ctx context.Context, c config, mode string, needIP boo
 		return tailnetTransport{}, err
 	}
 	identity := domain.TSNetIdentity{Client: client}
-	transport := tailnetTransport{Identity: identity, Nodes: identity, DNS: identity, Server: server, Client: client}
+	transport := tailnetTransport{Identity: identity, Nodes: identity, DNS: identity, Tags: identity, Server: server, Client: client}
 	transport.NodeConfig, transport.NodeConfigErr = identity.NodeConfig(ctx)
 	if needIP {
 		transport.IP, _ = server.TailscaleIPs()
@@ -60,4 +61,21 @@ func (t tailnetTransport) listenUDP(address string) (net.PacketConn, error) {
 		return t.Server.ListenPacket("udp", address)
 	}
 	return net.ListenPacket("udp", address)
+}
+
+func (t tailnetTransport) listenTCP(address string) (net.Listener, error) {
+	if t.Server != nil {
+		return t.Server.Listen("tcp", address)
+	}
+	return net.Listen("tcp", address)
+}
+
+// dial reaches a tailnet address: through tsnet in userspace mode, and
+// through the host's tailscaled routes otherwise.
+func (t tailnetTransport) dial(ctx context.Context, network, address string) (net.Conn, error) {
+	if t.Server != nil {
+		return t.Server.Dial(ctx, network, address)
+	}
+	var dialer net.Dialer
+	return dialer.DialContext(ctx, network, address)
 }

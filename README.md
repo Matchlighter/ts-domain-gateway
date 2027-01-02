@@ -67,6 +67,12 @@ They guys at Tailscale are _smart_ - they made a policy engine that is extensibl
             "ip": [ "udp:53" ]
         },
         {
+            // DNS nodes pull each other's mappings (only with "sync" configured)
+            "src": [ "tag:dgw-dns" ],
+            "dst": [ "tag:dgw-dns" ],
+            "ip": [ "tcp:8053" ]
+        },
+        {
             // Make sure your users can communicate with the configured Synthetic IPs
             "src": [
                 "group:whatever"
@@ -101,25 +107,34 @@ They guys at Tailscale are _smart_ - they made a policy engine that is extensibl
 
 ```jsonc
 {
-  // Optional explicit bind address for DNS. Empty binds UDP 53 on the chosen
-  // Tailscale address, which is the usual and safest setting.
-  // "dns_listen": "",
-
   // Local listener for tailscaled egress transparent interception.
   // "gateway_listen": "0.0.0.0:15001",
 
   // Unix LocalAPI socket used only with -mode tailscaled.
   // "tailscaled_socket": "/var/run/tailscale/tailscaled.sock",
 
-  // DNS allocation storage, created automatically. SQLite (or no database,
-  // for memory only) is this DNS node's own state; see "Slices". A
-  // PostgreSQL URL is instead shared by every DNS replica.
-  // "database": "postgres://domain_gateway:secret@db.example:5432/domain_gateway?sslmode=require",
-  "database": "sqlite://./dgw.db",
+  // DNS role only (like "egress" for the egress role).
+  "dns": {
+    // Optional explicit bind address for DNS. Empty binds UDP 53 on the
+    // chosen Tailscale address, which is the usual and safest setting.
+    // "listen": "",
 
-  // DNS role only. This node's share of every synthetic range; see "Slices".
-  // Omit for a single DNS node.
-  // "slice": { "index": 0, "count": 4 },
+    // Allocation storage, created automatically. SQLite (or no database, for
+    // memory only) is this DNS node's own state; see "Slices". A PostgreSQL
+    // URL is instead shared by every DNS replica.
+    // "database": "postgres://domain_gateway:secret@db.example:5432/domain_gateway?sslmode=require",
+    "database": "sqlite://./dgw.db",
+
+    // This node's share of every synthetic range; see "Slices". Omit for a
+    // single DNS node. -slice-index N overrides index, so DNS nodes can share
+    // one config file.
+    // "slice": { "index": 0, "count": 4 },
+
+    // Share mappings with the other DNS nodes; see "Peer sync".
+    // "sync": { "peer_tag": "tag:dgw-dns", "port": 8053, "pull_interval": "15m" }
+  },
+  // The older top-level "dns_listen", "database" and "allocation_lease" still
+  // work, but not alongside the same key in "dns".
 
   // Fallback resolver for both roles: host[:port] (port defaults to 53), or
   // "system" for the host's non-Tailscale resolver. Precedence is
@@ -224,7 +239,7 @@ Each DNS node issues addresses only from its own slice of every synthetic
 range, so two nodes never issue the same address:
 
 ```jsonc
-"slice": { "index": 0, "count": 4 }
+"dns": { "slice": { "index": 0, "count": 4 } }
 ```
 
 - `count` is a power of two, the most DNS nodes you ever expect, rounded up. It
@@ -232,6 +247,8 @@ range, so two nodes never issue the same address:
   sub-prefixes: a `/17` with `count: 4` gives four `/19`s, about 8k names each.
   Ranges too small to cut are refused and logged.
 - `index` is unique per DNS node across the whole tailnet, from 0 to `count - 1`.
+  `-slice-index N` on the command line overrides it, so every DNS node can use
+  the same config file.
   The slice of a range starts at `range start + index x (range size / count)`.
 - One `slice` setting covers every gateway. DNS learns ranges from the grants, so
   adding a gateway needs no DNS change. A grant with several prefixes has each
@@ -259,9 +276,46 @@ With `count: 4`, `198.18.0.0/15` gives four gateways a `/17` each:
 `198.18.0.0/15` is reserved for benchmarking, so LANs rarely use it. Some proxy
 tools use it for their own fake IPs, which would clash on a client running one.
 
-> **Not yet HA.** DNS nodes do not share mappings with each other yet. Until
-> peer sync lands, a node can only answer PTR for addresses it issued itself,
-> so do not run several SQLite DNS nodes in production.
+#### Peer sync
+With `sync` configured, each DNS node serves its live mappings over HTTP on the
+tailnet (`tcp:8053` by default) and pulls every peer's full list on startup and
+every `pull_interval` (default 15m). A node then answers A and PTR for mappings
+its peers issued, and a peer that missed updates, is new or lost its disk
+catches up on its next pull.
+
+```jsonc
+"dns": {
+  "slice": { "count": 4 },          // index from -slice-index
+  "sync": { "peer_tag": "tag:dgw-dns" }
+}
+```
+
+- **Peers** are the nodes carrying `peer_tag`, read live from the tailnet.
+  Requests from nodes without the tag are refused. The policy needs
+  `tag:dgw-dns -> tag:dgw-dns` on `tcp:8053` (see above).
+- **Slices are checked** on every pull. If a peer has the same `slice.index`
+  or a different `slice.count`, this node stops allocating, logs an error
+  and keeps serving the names it knows, until the next pull shows it fixed.
+  `sync` requires a `slice` with `count` of at least 2.
+- **Merging** is keyed by IP. For the same IP and name, the newest `last_seen`
+  wins. For the same IP with a different name, the newest allocation wins
+  (a reclaimed address). Expired records are ignored, so a peer cannot bring
+  them back, and timestamps in the future are clamped. Nodes need sane clocks
+  (NTP).
+- **An empty database** cannot know which of its own addresses are in use,
+  so it answers SERVFAIL for new protected names until it completes a pull
+  from at least one peer. In a brand-new cluster, peers answering with empty
+  lists count. Start a cluster's very first node, with no peers yet, once with
+  `-bootstrap`. A database that already holds mappings is intact and may
+  allocate without peers.
+- Adding a DNS node: give it an unused `index` and the same `count`. It
+  pulls, then allocates. Replacing one: shut the old one down for good first,
+  then reuse its `index`; the new one pulls before allocating.
+
+> **Not yet HA.** Nodes only learn each other's mappings on the next pull,
+> and every node still allocates its own address for a name it sees first.
+> Until push and the preferred-node rule land, do not run several SQLite DNS
+> nodes in production.
 
 Existing SQLite databases are migrated on first start: live rows move to the
 new address-keyed table and the old table is kept as

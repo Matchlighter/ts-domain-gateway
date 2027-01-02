@@ -24,16 +24,79 @@ import (
 )
 
 type config struct {
-	Listen                    string        `json:"dns_listen"`
 	GatewayListen             string        `json:"gateway_listen"`
 	TailscaledSocket          string        `json:"tailscaled_socket"`
-	Database                  string        `json:"database"`
-	AllocationLease           string        `json:"allocation_lease"`
 	UpstreamResolver          string        `json:"upstream_resolver"`
 	UpstreamResolverInterface string        `json:"upstream_resolver_interface"`
 	Egress                    *egressConfig `json:"egress"`
-	Slice                     *domain.Slice `json:"slice"`
-	TSNet                     tsnetConfig   `json:"tsnet"`
+	// DNS holds the dns role's settings, as Egress holds egress's.
+	DNS   *dnsSettings `json:"dns"`
+	TSNet tsnetConfig  `json:"tsnet"`
+
+	// The DNS settings, flattened from DNS (or the older top-level keys)
+	// and then overridden by flags.
+	Listen          string        `json:"-"`
+	Database        string        `json:"-"`
+	AllocationLease string        `json:"-"`
+	Slice           *domain.Slice `json:"-"`
+	Sync            *syncConfig   `json:"-"`
+}
+
+// dnsSettings is the "dns" section: everything only the dns role uses.
+type dnsSettings struct {
+	Listen          string        `json:"listen"`
+	Database        string        `json:"database"`
+	AllocationLease string        `json:"allocation_lease"`
+	Slice           *domain.Slice `json:"slice"`
+	Sync            *syncConfig   `json:"sync"`
+}
+
+// legacyDNSKeys are top-level keys from before the dns section. They still
+// work, but not together with the same key in dns.
+var legacyDNSKeys = map[string]string{"dns_listen": "listen", "database": "database", "allocation_lease": "allocation_lease"}
+
+// flattenDNS copies the dns section, and the older top-level keys, into c.
+func (c *config) flattenDNS(fields map[string]json.RawMessage) error {
+	for _, name := range []string{"slice", "sync"} {
+		if _, found := fields[name]; found {
+			return fmt.Errorf("%s belongs in the dns section: \"dns\": {\"%s\": ...}", name, name)
+		}
+	}
+	var legacy struct {
+		Listen          string `json:"dns_listen"`
+		Database        string `json:"database"`
+		AllocationLease string `json:"allocation_lease"`
+	}
+	raw, _ := json.Marshal(fields)
+	if err := json.Unmarshal(raw, &legacy); err != nil {
+		return err
+	}
+	c.Listen, c.Database, c.AllocationLease = legacy.Listen, legacy.Database, legacy.AllocationLease
+	if c.DNS == nil {
+		return nil
+	}
+	var section map[string]json.RawMessage
+	if err := json.Unmarshal(fields["dns"], &section); err != nil {
+		return err
+	}
+	for old, key := range legacyDNSKeys {
+		if _, top := fields[old]; top {
+			if _, nested := section[key]; nested {
+				return fmt.Errorf("%s is set both at the top level and as dns.%s; keep dns.%s", old, key, key)
+			}
+		}
+	}
+	if c.DNS.Listen != "" {
+		c.Listen = c.DNS.Listen
+	}
+	if c.DNS.Database != "" {
+		c.Database = c.DNS.Database
+	}
+	if c.DNS.AllocationLease != "" {
+		c.AllocationLease = c.DNS.AllocationLease
+	}
+	c.Slice, c.Sync = c.DNS.Slice, c.DNS.Sync
+	return nil
 }
 
 // egressConfig is the local startup authority for one egress instance. Its
@@ -69,6 +132,47 @@ func (l *ptrResolverList) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// syncConfig enables peer sync between DNS nodes. Each node serves its
+// mappings on port to nodes carrying peer_tag, and pulls theirs.
+type syncConfig struct {
+	PeerTag      string `json:"peer_tag"`
+	Port         int    `json:"port"`
+	PullInterval string `json:"pull_interval"`
+}
+
+const defaultSyncPort = 8053
+
+func (c syncConfig) port() int {
+	if c.Port == 0 {
+		return defaultSyncPort
+	}
+	return c.Port
+}
+
+func (c syncConfig) interval() time.Duration {
+	if c.PullInterval == "" {
+		return domain.DefaultPullInterval
+	}
+	interval, _ := time.ParseDuration(c.PullInterval)
+	return interval
+}
+
+func (c syncConfig) validate() error {
+	target, err := domain.ParsePTRTarget(c.PeerTag)
+	if err != nil || target.Kind != domain.PTRTargetTag {
+		return fmt.Errorf("invalid sync.peer_tag %q (want tag:<name>)", c.PeerTag)
+	}
+	if c.Port < 0 || c.Port > 65535 {
+		return fmt.Errorf("invalid sync.port %d", c.Port)
+	}
+	if c.PullInterval != "" {
+		if interval, err := time.ParseDuration(c.PullInterval); err != nil || interval <= 0 {
+			return fmt.Errorf("invalid sync.pull_interval %q", c.PullInterval)
+		}
+	}
+	return nil
+}
+
 // localEgressGatewayKey names the single local gateway entry used for egress
 // flow enforcement and route advertisement.
 const localEgressGatewayKey = "local-egress"
@@ -85,6 +189,9 @@ type command struct {
 	Role      string
 	Transport string
 	Config    config
+	// Bootstrap lets a cluster's first DNS node allocate with an empty
+	// database and no peer to pull from.
+	Bootstrap bool
 }
 
 func main() {
@@ -93,7 +200,7 @@ func main() {
 		log.Fatal(err)
 	}
 	if cmd.Role == "dns" {
-		runDNS(context.Background(), cmd.Config, cmd.Transport)
+		runDNS(context.Background(), cmd.Config, cmd.Transport, cmd.Bootstrap)
 		return
 	}
 	runEgress(context.Background(), cmd.Config, cmd.Transport)
@@ -142,6 +249,9 @@ func parseCommand(args []string) (command, error) {
 	if err := json.Unmarshal(data, &c); err != nil {
 		return command{}, err
 	}
+	if err := c.flattenDNS(fields); err != nil {
+		return command{}, err
+	}
 	fs := flag.NewFlagSet("domain-gateway "+args[0], flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	mode := fs.String("mode", "tsnet", "transport: tsnet or tailscaled")
@@ -157,11 +267,24 @@ func parseCommand(args []string) (command, error) {
 	fs.StringVar(&c.TSNet.AuthKey, "tsnet-auth-key", c.TSNet.AuthKey, "tsnet auth key")
 	fs.StringVar(&c.TSNet.ControlURL, "tsnet-control-url", c.TSNet.ControlURL, "tsnet coordination server URL")
 	tags := fs.String("tsnet-tags", strings.Join(c.TSNet.Tags, ","), "comma-separated tsnet tags")
+	sliceIndex := fs.Int("slice-index", -1, "dns role: this node's dns.slice.index, so DNS nodes can share one config file")
+	bootstrap := fs.Bool("bootstrap", false, "dns role with sync: allocate from an empty database without a peer (a new cluster's first node only)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return command{}, err
 	}
 	if *mode != "tsnet" && *mode != "tailscaled" {
 		return command{}, fmt.Errorf("invalid -mode %q (want tsnet or tailscaled)", *mode)
+	}
+	if *sliceIndex >= 0 {
+		if c.Slice == nil || c.Slice.Count == 0 {
+			return command{}, fmt.Errorf("-slice-index needs dns.slice.count in the config")
+		}
+		slice := *c.Slice
+		slice.Index = *sliceIndex
+		c.Slice = &slice
+	}
+	if args[0] != "dns" && c.DNS != nil {
+		return command{}, fmt.Errorf("the dns section is only valid for the dns role")
 	}
 	if c.AllocationLease != "" {
 		lease, err := time.ParseDuration(c.AllocationLease)
@@ -174,7 +297,7 @@ func parseCommand(args []string) (command, error) {
 	}
 	if c.Slice != nil {
 		if args[0] != "dns" {
-			return command{}, fmt.Errorf("slice is only valid for the dns role")
+			return command{}, fmt.Errorf("dns.slice is only valid for the dns role")
 		}
 		if err := c.Slice.Validate(); err != nil {
 			return command{}, err
@@ -182,6 +305,23 @@ func parseCommand(args []string) (command, error) {
 		if strings.HasPrefix(c.Database, "postgres:") && c.Slice.Count > 1 {
 			return command{}, fmt.Errorf("slice needs each DNS node's own sqlite:// database, not a shared PostgreSQL one")
 		}
+	}
+	if c.Sync != nil {
+		if args[0] != "dns" {
+			return command{}, fmt.Errorf("dns.sync is only valid for the dns role")
+		}
+		if err := c.Sync.validate(); err != nil {
+			return command{}, err
+		}
+		if c.Slice == nil || c.Slice.Count < 2 {
+			return command{}, fmt.Errorf("sync needs a slice with count of at least 2, so each DNS node has its own slice")
+		}
+		if strings.HasPrefix(c.Database, "postgres:") {
+			return command{}, fmt.Errorf("sync is for DNS nodes with their own sqlite:// database, not a shared PostgreSQL one")
+		}
+	}
+	if *bootstrap && c.Sync == nil {
+		return command{}, fmt.Errorf("-bootstrap is only meaningful for the dns role with sync configured")
 	}
 	if args[0] == "dns" && c.UpstreamResolver != "" {
 		if _, ok := domain.NormalizeDNSUpstream(c.UpstreamResolver); !ok {
@@ -210,7 +350,7 @@ func parseCommand(args []string) (command, error) {
 	} else {
 		c.TSNet.Tags = strings.Split(*tags, ",")
 	}
-	return command{Role: args[0], Transport: *mode, Config: c}, nil
+	return command{Role: args[0], Transport: *mode, Config: c, Bootstrap: *bootstrap}, nil
 }
 
 // configuredResolver validates an egress resolver. Egress lookups have no DNS
@@ -591,7 +731,7 @@ func runEgress(ctx context.Context, c config, transport string) {
 	}
 }
 
-func runDNS(ctx context.Context, c config, transport string) {
+func runDNS(ctx context.Context, c config, transport string, bootstrap bool) {
 	tailnet, err := openTailnetTransport(ctx, c, transport, true)
 	if err != nil {
 		log.Fatal(err)
@@ -613,6 +753,9 @@ func runDNS(ctx context.Context, c config, transport string) {
 		log.Fatal(err)
 	}
 	defer closeStore()
+	if c.Sync != nil {
+		startSync(ctx, c, tailnet, store.(*domain.SliceStore), lease, bootstrap)
+	}
 	s := &domain.Service{Identity: tailnet.Identity, Gateways: map[string]domain.Gateway{}, Allocations: alloc, Lifecycle: &domain.AllocationLifecycle{Allocator: alloc, Store: store, Lease: lease}}
 	conn, err := tailnet.listenUDP(dnsListenAddress(c.Listen, tailnet.IP))
 	if err != nil {
@@ -654,6 +797,44 @@ func runDNS(ctx context.Context, c config, transport string) {
 			}
 		},
 	}).Serve(ctx, conn)
+}
+
+// startSync serves this node's mappings to its DNS peers and pulls theirs.
+// A node whose database started empty gets SERVFAIL for new names until its
+// first pull, unless bootstrap marks it as a new cluster's first node.
+func startSync(ctx context.Context, c config, tailnet tailnetTransport, store *domain.SliceStore, lease time.Duration, bootstrap bool) {
+	store.RequireSync()
+	if bootstrap {
+		if err := store.MarkSynced(ctx); err != nil {
+			log.Fatal(err)
+		}
+		log.Print("domain-gateway: -bootstrap: allocating without a first pull from a peer")
+	}
+	// tsnet listens only on the tailnet; tailscaled mode binds the node's
+	// tailnet address so peers cannot reach it from another interface.
+	address := ":" + strconv.Itoa(c.Sync.port())
+	if tailnet.Server == nil {
+		address = net.JoinHostPort(tailnet.IP.String(), strconv.Itoa(c.Sync.port()))
+	}
+	listener, err := tailnet.listenTCP(address)
+	if err != nil {
+		log.Fatalf("peer sync listener: %v", err)
+	}
+	syncer := &domain.Syncer{
+		Store:    store,
+		PeerTag:  c.Sync.PeerTag,
+		Peers:    domain.TaggedPeers(tailnet.Nodes, c.Sync.PeerTag, []netip.Addr{tailnet.IP}, c.Sync.port()),
+		Tags:     tailnet.Tags,
+		Dial:     tailnet.dial,
+		Interval: c.Sync.interval(),
+		Lease:    lease,
+	}
+	go func() {
+		if err := syncer.Serve(ctx, listener); err != nil && ctx.Err() == nil {
+			log.Fatalf("peer sync server: %v", err)
+		}
+	}()
+	go syncer.Run(ctx)
 }
 
 func dnsListenAddress(configured string, ip netip.Addr) string {
