@@ -65,7 +65,11 @@ func (r *Resource) UnmarshalJSON(data []byte) error {
 type Grant struct {
 	UpstreamDNS string     `json:"upstreamDNS"`
 	Resources   []Resource `json:"resources"`
-	Ranges      []netip.Prefix
+	// Ranges is the grant's own "range", or, for a grant that names a
+	// gateway, that gateway's ranges once ResolveGrants has run.
+	Ranges []netip.Prefix
+	// Gateway names a gateway (its egress tag) instead of listing ranges.
+	Gateway string
 }
 
 func (g *Grant) UnmarshalJSON(data []byte) error {
@@ -73,11 +77,21 @@ func (g *Grant) UnmarshalJSON(data []byte) error {
 		UpstreamDNS string          `json:"upstreamDNS"`
 		Resources   []Resource      `json:"resources"`
 		Ranges      json.RawMessage `json:"range"`
+		Gateway     string          `json:"gateway"`
 	}
 	if err := json.Unmarshal(data, &grant); err != nil {
 		return err
 	}
 	g.UpstreamDNS, g.Resources = grant.UpstreamDNS, grant.Resources
+	// A grant with a range keeps using it, even if it also names a gateway
+	// (older policies carried both), so existing grants behave as before.
+	if grant.Gateway != "" && grant.Ranges == nil {
+		if !strings.HasPrefix(grant.Gateway, "tag:") || len(grant.Gateway) == len("tag:") {
+			return errors.New("gateway must be the egress tag, tag:<name>")
+		}
+		g.Gateway = grant.Gateway
+		return nil
+	}
 	var values []string
 	if err := json.Unmarshal(grant.Ranges, &values); err != nil || len(values) == 0 {
 		return errors.New("invalid gateway range")
@@ -99,7 +113,10 @@ func (g *Grant) UnmarshalJSON(data []byte) error {
 }
 
 type Gateway struct {
-	Prefixes       []netip.Prefix
+	Prefixes []netip.Prefix
+	// Names are the gateways (egress tags) this egress serves. A grant that
+	// names one of them applies here whatever its ranges resolve to.
+	Names          []string
 	Resolver       string
 	SystemResolver bool // Resolver must use the host's non-Tailscale DNS path.
 }
@@ -225,7 +242,7 @@ func Parse(capmap map[string]json.RawMessage) []Grant {
 	grants := make([]Grant, 0, len(entries))
 	for _, entry := range entries {
 		var g Grant
-		if json.Unmarshal(entry, &g) != nil || len(g.Ranges) == 0 || len(g.Resources) == 0 {
+		if json.Unmarshal(entry, &g) != nil || (len(g.Ranges) == 0 && g.Gateway == "") || len(g.Resources) == 0 {
 			continue
 		}
 		valid := true
@@ -264,7 +281,7 @@ func GatewayFor(grants []Grant, gateway Gateway, name, proto string, port uint16
 	systemResolver := gateway.SystemResolver
 	matched := false
 	for _, grant := range grants {
-		if !samePrefixSlice(grant.Ranges, gateway.Prefixes) {
+		if !grantServes(grant, gateway) {
 			continue
 		}
 		for _, resource := range grant.Resources {
@@ -299,6 +316,20 @@ func GatewayFor(grants []Grant, gateway Gateway, name, proto string, port uint16
 	return gateway, true
 }
 
+// grantServes reports whether a grant is for this egress: it names one of
+// the egress's gateways, or its own ranges exactly match the egress's.
+func grantServes(grant Grant, gateway Gateway) bool {
+	if grant.Gateway != "" {
+		for _, served := range gateway.Names {
+			if served == grant.Gateway {
+				return true
+			}
+		}
+		return false
+	}
+	return samePrefixSlice(grant.Ranges, gateway.Prefixes)
+}
+
 func Authorize(grants []Grant, prefixes []netip.Prefix, name, proto string, port uint16) bool {
 	for _, g := range grants {
 		if !samePrefixSlice(g.Ranges, prefixes) {
@@ -318,6 +349,10 @@ func Authorize(grants []Grant, prefixes []netip.Prefix, name, proto string, port
 func RangesForName(grants []Grant, name string) ([]netip.Prefix, bool) {
 	var ranges []netip.Prefix
 	for _, grant := range grants {
+		if len(grant.Ranges) == 0 {
+			// A gateway this node does not know: nothing to allocate from.
+			continue
+		}
 		for _, resource := range grant.Resources {
 			if !match(resource.Domain, name) {
 				continue

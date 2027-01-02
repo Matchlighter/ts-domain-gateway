@@ -22,6 +22,9 @@ type Platform struct {
 	DNS domain.DNSConfigSource
 	// Tags names the tags of the node using an address (peer sync auth).
 	Tags domain.NodeTagSource
+	// Self reads this node's own NodeAttr settings live, such as the
+	// gateways map after a policy edit.
+	Self domain.NodeConfigSource
 	// NodeConfig is this node's own settings from the control plane, or
 	// NodeConfigErr when they could not be read.
 	NodeConfig    domain.NodeConfig

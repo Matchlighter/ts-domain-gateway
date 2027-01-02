@@ -43,7 +43,7 @@ type Options struct {
 func Open(ctx context.Context, options Options) (platform.Platform, error) {
 	if options.Mode == "tailscaled" {
 		api := NewLocalAPI(options.Socket)
-		result := platform.Platform{Identity: api, Inventory: api, DNS: api, Tags: api}
+		result := platform.Platform{Identity: api, Inventory: api, DNS: api, Tags: api, Self: api}
 		result.NodeConfig, result.NodeConfigErr = api.NodeConfig(ctx)
 		data := &hostDataplane{gatewayListen: options.GatewayListen}
 		if options.NeedSelfAddr {
@@ -70,7 +70,7 @@ func Open(ctx context.Context, options Options) (platform.Platform, error) {
 		}
 	}
 	identity := TSNetIdentity{Client: client}
-	result := platform.Platform{Identity: identity, Inventory: identity, DNS: identity, Tags: identity}
+	result := platform.Platform{Identity: identity, Inventory: identity, DNS: identity, Tags: identity, Self: identity}
 	result.NodeConfig, result.NodeConfigErr = identity.NodeConfig(ctx)
 	self, _ := server.TailscaleIPs()
 	result.Net = &tsnetDataplane{server: server, client: client, self: self}

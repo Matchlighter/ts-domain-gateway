@@ -30,10 +30,18 @@ func NormalizeDNSUpstream(upstream string) (string, bool) {
 type NodeConfig struct {
 	UpstreamDNS    string `json:"upstreamDNS"`
 	HasUpstreamDNS bool   `json:"-"`
+	// Gateways maps a gateway name (its egress tag) to its synthetic
+	// ranges. Grants can name a gateway instead of repeating its ranges.
+	Gateways GatewayRanges `json:"-"`
+	// GatewaysErr is why a gateways entry was ignored. It does not affect
+	// UpstreamDNS.
+	GatewaysErr error `json:"-"`
 }
 
-// ConfigFromNodeAttrs accepts typed resolver configuration. Gateway ranges
-// belong to the egress configuration and the policy grants, not NodeAttrs.
+// ConfigFromNodeAttrs reads the NodeAttr application payloads: each may set
+// upstreamDNS, gateways, or both. An invalid upstreamDNS invalidates the
+// config; an invalid gateways map is only dropped, with GatewaysErr set, so it
+// cannot take the resolver with it.
 func ConfigFromNodeAttrs(caps map[string]json.RawMessage) (NodeConfig, bool) {
 	raw, ok := caps[NodeConfigCapability]
 	if !ok {
@@ -44,13 +52,20 @@ func ConfigFromNodeAttrs(caps map[string]json.RawMessage) (NodeConfig, bool) {
 		return NodeConfig{}, false
 	}
 	result := NodeConfig{}
+	var gatewayEntries []json.RawMessage
 	for _, raw := range values {
 		var config struct {
 			UpstreamDNS string          `json:"upstreamDNS"`
 			Gateways    json.RawMessage `json:"gateways"`
 		}
-		if json.Unmarshal(raw, &config) != nil || config.UpstreamDNS == "" || config.Gateways != nil {
+		if json.Unmarshal(raw, &config) != nil || (config.UpstreamDNS == "" && config.Gateways == nil) {
 			return NodeConfig{}, false
+		}
+		if config.Gateways != nil {
+			gatewayEntries = append(gatewayEntries, config.Gateways)
+		}
+		if config.UpstreamDNS == "" {
+			continue
 		}
 		resolver, valid := NormalizeDNSUpstream(config.UpstreamDNS)
 		if !valid {
@@ -61,6 +76,12 @@ func ConfigFromNodeAttrs(caps map[string]json.RawMessage) (NodeConfig, bool) {
 		}
 		result.UpstreamDNS = resolver
 		result.HasUpstreamDNS = true
+	}
+	if result.UpstreamDNS == "" {
+		result.UpstreamDNS = "system"
+	}
+	if len(gatewayEntries) > 0 {
+		result.Gateways, result.GatewaysErr = parseGatewayRanges(gatewayEntries)
 	}
 	return result, true
 }

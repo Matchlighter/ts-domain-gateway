@@ -462,3 +462,40 @@ func TestMaxNamesPerClientLivesInDNS(t *testing.T) {
 		t.Fatal("top-level max_names_per_client was accepted")
 	}
 }
+
+func TestEgressRangesPreferTheGatewaysMap(t *testing.T) {
+	policy := domain.GatewayRanges{"tag:dgw-egress-1": {netip.MustParsePrefix("198.18.0.0/17")}}
+	pinned := []netip.Prefix{netip.MustParsePrefix("10.254.0.0/18")}
+	tags := []string{"tag:dgw-egress-1"}
+	if ranges, _, err := egressRanges(policy, tags, nil); err != nil || len(ranges) != 1 || ranges[0] != policy["tag:dgw-egress-1"][0] {
+		t.Fatalf("policy only: %v, %v", ranges, err)
+	}
+	if ranges, source, err := egressRanges(policy, tags, pinned); err != nil || ranges[0] != policy["tag:dgw-egress-1"][0] || !strings.Contains(source, "ignored") {
+		t.Fatalf("policy wins over pinned: %v %q %v", ranges, source, err)
+	}
+	if ranges, _, err := egressRanges(nil, tags, pinned); err != nil || ranges[0] != pinned[0] {
+		t.Fatalf("pinned fallback: %v, %v", ranges, err)
+	}
+	if ranges, _, err := egressRanges(policy, []string{"tag:other"}, pinned); err != nil || ranges[0] != pinned[0] {
+		t.Fatalf("other tag falls back to pinned: %v, %v", ranges, err)
+	}
+	if _, _, err := egressRanges(nil, tags, nil); err == nil {
+		t.Fatal("no ranges at all was accepted")
+	}
+}
+
+func TestEgressConfigNoLongerNeedsRanges(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"egress":{"ptr_resolver":"tag:dgw-dns"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parseCommand([]string{"egress", "-config", path}); err != nil {
+		t.Fatalf("egress without ranges: %v", err)
+	}
+	if err := os.WriteFile(path, []byte(`{"egress":{"ranges":["198.18.0.1/17"]}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parseCommand([]string{"egress", "-config", path}); err == nil {
+		t.Fatal("an invalid pinned range was accepted")
+	}
+}

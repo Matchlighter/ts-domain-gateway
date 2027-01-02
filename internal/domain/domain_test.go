@@ -101,19 +101,38 @@ func TestMalformedCapabilityRangesFailClosed(t *testing.T) {
 	}
 }
 
-func TestCapabilityRangeIsRequiredAndGatewayIsIgnored(t *testing.T) {
-	missingRange := Parse(map[string]json.RawMessage{Capability: json.RawMessage(`[
-		{"gateway":"tag:obsolete","resources":[{"domain":"app.example.com"}]}
-	]`)})
-	if len(missingRange) != 0 {
-		t.Fatal("capability without range authorized")
-	}
-	grants := Parse(map[string]json.RawMessage{Capability: json.RawMessage(`[
-		{"gateway":"tag:obsolete","range":["10.254.0.0/29"],"resources":[{"domain":"app.example.com"}]}
+func TestGatewayGrantNeedsTheGatewaysMapAndRangeStillWins(t *testing.T) {
+	named := Parse(map[string]json.RawMessage{Capability: json.RawMessage(`[
+		{"gateway":"tag:dgw-egress-1","resources":[{"domain":"app.example.com"}]}
 	]`)})
 	prefixes := []netip.Prefix{netip.MustParsePrefix("10.254.0.0/29")}
-	if !Authorize(grants, prefixes, "app.example.com", "tcp", 443) {
-		t.Fatal("legacy gateway field changed range-based authorization")
+	if len(named) != 1 || Authorize(named, prefixes, "app.example.com", "tcp", 443) {
+		t.Fatal("an unresolved gateway grant authorized a range")
+	}
+	if _, ok := RangesForName(ResolveGrants(named, GatewayRanges{"tag:other": prefixes}), "app.example.com"); ok {
+		t.Fatal("a grant for an unknown gateway gave DNS ranges")
+	}
+	// Egress matches a gateway grant by name, with or without the map.
+	egress := Gateway{Prefixes: prefixes, Names: []string{"tag:dgw-egress-1"}}
+	if _, ok := GatewayFor(ResolveGrants(named, nil), egress, "app.example.com", "tcp", 443); !ok {
+		t.Fatal("egress did not match a grant naming its gateway")
+	}
+	if _, ok := GatewayFor(named, Gateway{Prefixes: prefixes, Names: []string{"tag:dgw-egress-2"}}, "app.example.com", "tcp", 443); ok {
+		t.Fatal("egress matched a grant naming another gateway")
+	}
+	resolved := ResolveGrants(named, GatewayRanges{"tag:dgw-egress-1": prefixes})
+	if !Authorize(resolved, prefixes, "app.example.com", "tcp", 443) {
+		t.Fatal("a resolved gateway grant did not authorize its ranges")
+	}
+	// Older grants carried both; their range keeps deciding.
+	both := Parse(map[string]json.RawMessage{Capability: json.RawMessage(`[
+		{"gateway":"tag:obsolete","range":["10.254.0.0/29"],"resources":[{"domain":"app.example.com"}]}
+	]`)})
+	if len(both) != 1 || both[0].Gateway != "" || !Authorize(both, prefixes, "app.example.com", "tcp", 443) {
+		t.Fatalf("grant with range and gateway = %+v", both)
+	}
+	if len(Parse(map[string]json.RawMessage{Capability: json.RawMessage(`[{"gateway":"dgw-egress-1","resources":[{"domain":"app.example.com"}]}]`)})) != 0 {
+		t.Fatal("a gateway that is not a tag was accepted")
 	}
 }
 

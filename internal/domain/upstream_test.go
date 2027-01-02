@@ -7,9 +7,18 @@ import (
 	"testing"
 )
 
-func TestNodeAttrRejectsGatewayRanges(t *testing.T) {
-	if _, ok := ConfigFromNodeAttrs(map[string]json.RawMessage{NodeConfigCapability: json.RawMessage(`[{"upstreamDNS":"system","gateways":{"tag:home":{"range":["10.254.0.0/30"]}}}]`)}); ok {
-		t.Fatal("accepted removed gateway ranges")
+func TestNodeAttrGatewayRanges(t *testing.T) {
+	got, ok := ConfigFromNodeAttrs(map[string]json.RawMessage{NodeConfigCapability: json.RawMessage(`[
+		{"upstreamDNS":"192.0.2.53"},
+		{"gateways":{"tag:home":{"range":["10.254.0.0/30"]}}},
+		{"gateways":{"tag:work":{"range":["10.254.1.0/24","10.254.2.0/24"]},"tag:home":{"range":["10.254.0.0/30"]}}}
+	]`)})
+	if !ok || got.GatewaysErr != nil || got.UpstreamDNS != "192.0.2.53:53" || len(got.Gateways) != 2 || len(got.Gateways["tag:work"]) != 2 {
+		t.Fatalf("config = %#v, ok = %v", got, ok)
+	}
+	only, ok := ConfigFromNodeAttrs(map[string]json.RawMessage{NodeConfigCapability: json.RawMessage(`[{"gateways":{"tag:home":{"range":["10.254.0.0/30"]}}}]`)})
+	if !ok || only.UpstreamDNS != "system" || only.HasUpstreamDNS || len(only.Gateways) != 1 {
+		t.Fatalf("gateways-only config = %#v, ok = %v", only, ok)
 	}
 }
 
@@ -40,9 +49,16 @@ func TestNodeAttrsRejectInvalidDuplicateAndOverlappingRanges(t *testing.T) {
 		`[{"upstreamDNS":"system","gateways":{"tag:home":{"range":["10.254.0.0/24"]},"tag:work":{"range":["10.254.0.128/25"]}}}]`,
 		`[{"upstreamDNS":"system","gateways":{"tag:home":{"range":["not-a-prefix"]}}}]`,
 	}
+	tests = append(tests,
+		`[{"gateways":{"home":{"range":["10.254.0.0/24"]}}}]`,
+		`[{"gateways":{"tag:home":{"range":["10.254.0.0/24"]}}},{"gateways":{"tag:home":{"range":["10.254.1.0/24"]}}}]`,
+		`[{"gateways":{"tag:home":{"range":[]}}}]`,
+	)
 	for _, raw := range tests {
-		if _, ok := ConfigFromNodeAttrs(map[string]json.RawMessage{NodeConfigCapability: json.RawMessage(raw)}); ok {
-			t.Fatalf("accepted ambiguous gateway configuration: %s", raw)
+		got, ok := ConfigFromNodeAttrs(map[string]json.RawMessage{NodeConfigCapability: json.RawMessage(raw)})
+		// A bad gateways map is dropped but keeps the resolver.
+		if !ok || got.GatewaysErr == nil || got.Gateways != nil || got.UpstreamDNS != "system" {
+			t.Fatalf("ambiguous gateway configuration %s = %#v, %v", raw, got, ok)
 		}
 	}
 }
