@@ -239,3 +239,26 @@ func TestSyntheticAnswersUseShortTTL(t *testing.T) {
 		}
 	}
 }
+
+func TestQuestionCarriesClientSubnet(t *testing.T) {
+	name := dnsmessage.MustNewName("7.0.18.198.in-addr.arpa.")
+	var opt dnsmessage.ResourceHeader
+	if err := opt.SetEDNS0(1232, dnsmessage.RCodeSuccess, false); err != nil {
+		t.Fatal(err)
+	}
+	data := []byte{0, 1, 32, 0, 100, 64, 0, 2}
+	message := dnsmessage.Message{Header: dnsmessage.Header{ID: 7}, Questions: []dnsmessage.Question{{Name: name, Type: dnsmessage.TypePTR, Class: dnsmessage.ClassINET}},
+		Additionals: []dnsmessage.Resource{{Header: opt, Body: &dnsmessage.OPTResource{Options: []dnsmessage.Option{{Code: 8, Data: data}}}}}}
+	packed, err := message.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	question, _, ok := parseQuestion(packed)
+	if !ok || question.ClientSubnet.String() != "100.64.0.2/32" {
+		t.Fatalf("question = %+v, %v", question, ok)
+	}
+	plain, _, _ := parseQuestion(query("x.example", TypeA))
+	if plain.ClientSubnet.IsValid() {
+		t.Fatal("a plain query reported a client subnet")
+	}
+}

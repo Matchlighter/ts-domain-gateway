@@ -22,6 +22,9 @@ type Platform struct {
 	DNS domain.DNSConfigSource
 	// Tags names the tags of the node using an address (peer sync auth).
 	Tags domain.NodeTagSource
+	// Routes names the subnet routes the node using an address is primary
+	// for (per-identity PTR trust).
+	Routes domain.NodeRouteSource
 	// NodeConfig is this node's own settings from the control plane, or
 	// NodeConfigErr when they could not be read.
 	NodeConfig    domain.NodeConfig

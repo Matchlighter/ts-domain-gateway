@@ -398,6 +398,33 @@ func TestSelfCheckConfig(t *testing.T) {
 	}
 }
 
+func TestParseCommandValidatesPerIdentity(t *testing.T) {
+	for _, test := range []struct {
+		role, config string
+		ok           bool
+	}{
+		{"dns", `{"per_identity":true}`, true},
+		{"dns", `{"per_identity":true,"dns":{"egress_tag":"tag:dgw-egress"}}`, true},
+		{"dns", `{"per_identity":true,"dns":{"egress_tag":["tag:dgw-egress-1","tag:dgw-egress-2"]}}`, true},
+		{"dns", `{"per_identity":true,"dns":{"egress_tag":"dgw-egress"}}`, false},
+		{"dns", `{"dns":{"egress_tag":"tag:dgw-egress"}}`, false},
+		{"dns", `{"per_identity":true,"database":"postgres://db/dgw"}`, false},
+		{"dns", `{"per_identity":true,"dns":{"database":"postgres://db/dgw"}}`, false},
+		{"dns", `{"per_identity":true,"dns":{"slice":{"count":4},"sync":{"peer_tag":"tag:dgw-dns"},"egress_tag":"tag:dgw-egress"}}`, true},
+		{"egress", `{"per_identity":true,"egress":{"ranges":["198.18.0.0/17"],"ptr_resolver":"tag:dgw-dns"}}`, true},
+		{"egress", `{"per_identity":true,"egress":{"ranges":["198.18.0.0/17"]}}`, false},
+		{"egress", `{"dns":{"egress_tag":"tag:dgw-egress"},"egress":{"ranges":["198.18.0.0/17"]}}`, false},
+	} {
+		path := filepath.Join(t.TempDir(), "config.json")
+		if err := os.WriteFile(path, []byte(test.config), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := parseCommand([]string{test.role, "-config", path}); (err == nil) != test.ok {
+			t.Fatalf("%s %s: err = %v, want ok = %v", test.role, test.config, err, test.ok)
+		}
+	}
+}
+
 func TestDNSSectionAndLegacyKeys(t *testing.T) {
 	write := func(config string) string {
 		path := filepath.Join(t.TempDir(), "config.json")

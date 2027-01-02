@@ -28,7 +28,10 @@ func NewLocalAPI(socket string) *LocalAPI {
 
 type localWhoIs struct {
 	CapMap map[string]json.RawMessage
-	Node   struct{ Tags []string }
+	Node   struct {
+		Tags          []string
+		PrimaryRoutes []netip.Prefix
+	}
 }
 
 func (l *LocalAPI) whoIs(ctx context.Context, source, destination netip.Addr) (localWhoIs, error) {
@@ -159,6 +162,15 @@ func (l *LocalAPI) NodeTags(ctx context.Context, source netip.Addr) ([]string, e
 		return nil, err
 	}
 	return response.Node.Tags, nil
+}
+
+// NodeRoutes returns the subnet routes the node using source is primary for.
+func (l *LocalAPI) NodeRoutes(ctx context.Context, source netip.Addr) ([]netip.Prefix, error) {
+	response, err := l.whoIs(ctx, source, netip.Addr{})
+	if err != nil {
+		return nil, err
+	}
+	return response.Node.PrimaryRoutes, nil
 }
 
 // DNSConfig reads the DNS settings the control plane pushed to tailscaled.

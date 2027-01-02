@@ -63,3 +63,17 @@ func TestResolveTagsUsesCurrentTailnetNodeTags(t *testing.T) {
 		t.Fatalf("refreshed tag resolution = %v, %v", addresses, tagged)
 	}
 }
+
+func TestLocalAPINodeRoutes(t *testing.T) {
+	api := &LocalAPI{client: &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		if request.URL.Path != "/localapi/v0/whois" || request.URL.Query().Get("addr") != "100.64.0.9" {
+			t.Fatalf("request = %s", request.URL)
+		}
+		body := `{"Node":{"Tags":["tag:egress"],"PrimaryRoutes":["198.18.0.0/17"]}}`
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewBufferString(body)), Header: make(http.Header)}, nil
+	})}}
+	routes, err := api.NodeRoutes(context.Background(), netip.MustParseAddr("100.64.0.9"))
+	if err != nil || len(routes) != 1 || routes[0] != netip.MustParsePrefix("198.18.0.0/17") {
+		t.Fatalf("NodeRoutes() = %v, %v", routes, err)
+	}
+}

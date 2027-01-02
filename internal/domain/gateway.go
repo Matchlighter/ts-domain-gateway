@@ -78,7 +78,13 @@ func (s *Service) ProxyTCP(ctx context.Context, client net.Conn, src, dst netip.
 			return net.DefaultResolver.LookupAddr(ctx, ip.String())
 		}
 	}
-	names, err := lookupPTR(ctx, dst.Addr())
+	var names []string
+	var err error
+	if s.PTRLookupFrom != nil {
+		names, err = s.PTRLookupFrom(ctx, src.Addr(), dst.Addr())
+	} else {
+		names, err = lookupPTR(ctx, dst.Addr())
+	}
 	if err != nil || len(names) != 1 {
 		return
 	}
