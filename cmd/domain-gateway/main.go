@@ -24,18 +24,83 @@ import (
 )
 
 type config struct {
-	Listen                    string        `json:"dns_listen"`
 	GatewayListen             string        `json:"gateway_listen"`
 	TailscaledSocket          string        `json:"tailscaled_socket"`
-	Database                  string        `json:"database"`
-	AllocationLease           string        `json:"allocation_lease"`
-	MaxNamesPerClient         int           `json:"max_names_per_client"`
 	UpstreamResolver          string        `json:"upstream_resolver"`
 	UpstreamResolverInterface string        `json:"upstream_resolver_interface"`
 	Egress                    *egressConfig `json:"egress"`
-	Slice                     *domain.Slice `json:"slice"`
-	Sync                      *syncConfig   `json:"sync"`
-	TSNet                     tsnetConfig   `json:"tsnet"`
+	// DNS holds the dns role's settings, as Egress holds egress's.
+	DNS   *dnsSettings `json:"dns"`
+	TSNet tsnetConfig  `json:"tsnet"`
+
+	// The DNS settings, flattened from DNS (or the older top-level keys)
+	// and then overridden by flags.
+	Listen            string        `json:"-"`
+	Database          string        `json:"-"`
+	AllocationLease   string        `json:"-"`
+	Slice             *domain.Slice `json:"-"`
+	Sync              *syncConfig   `json:"-"`
+	MaxNamesPerClient int           `json:"-"`
+}
+
+// dnsSettings is the "dns" section: everything only the dns role uses.
+type dnsSettings struct {
+	Listen          string        `json:"listen"`
+	Database        string        `json:"database"`
+	AllocationLease string        `json:"allocation_lease"`
+	Slice           *domain.Slice `json:"slice"`
+	Sync            *syncConfig   `json:"sync"`
+	// MaxNamesPerClient caps the live names one client may create (default
+	// 5000; negative turns the cap off).
+	MaxNamesPerClient int `json:"max_names_per_client"`
+}
+
+// legacyDNSKeys are top-level keys from before the dns section. They still
+// work, but not together with the same key in dns.
+var legacyDNSKeys = map[string]string{"dns_listen": "listen", "database": "database", "allocation_lease": "allocation_lease"}
+
+// flattenDNS copies the dns section, and the older top-level keys, into c.
+func (c *config) flattenDNS(fields map[string]json.RawMessage) error {
+	for _, name := range []string{"slice", "sync", "max_names_per_client"} {
+		if _, found := fields[name]; found {
+			return fmt.Errorf("%s belongs in the dns section: \"dns\": {\"%s\": ...}", name, name)
+		}
+	}
+	var legacy struct {
+		Listen          string `json:"dns_listen"`
+		Database        string `json:"database"`
+		AllocationLease string `json:"allocation_lease"`
+	}
+	raw, _ := json.Marshal(fields)
+	if err := json.Unmarshal(raw, &legacy); err != nil {
+		return err
+	}
+	c.Listen, c.Database, c.AllocationLease = legacy.Listen, legacy.Database, legacy.AllocationLease
+	if c.DNS == nil {
+		return nil
+	}
+	var section map[string]json.RawMessage
+	if err := json.Unmarshal(fields["dns"], &section); err != nil {
+		return err
+	}
+	for old, key := range legacyDNSKeys {
+		if _, top := fields[old]; top {
+			if _, nested := section[key]; nested {
+				return fmt.Errorf("%s is set both at the top level and as dns.%s; keep dns.%s", old, key, key)
+			}
+		}
+	}
+	if c.DNS.Listen != "" {
+		c.Listen = c.DNS.Listen
+	}
+	if c.DNS.Database != "" {
+		c.Database = c.DNS.Database
+	}
+	if c.DNS.AllocationLease != "" {
+		c.AllocationLease = c.DNS.AllocationLease
+	}
+	c.Slice, c.Sync, c.MaxNamesPerClient = c.DNS.Slice, c.DNS.Sync, c.DNS.MaxNamesPerClient
+	return nil
 }
 
 // egressConfig is the local startup authority for one egress instance. Its
@@ -188,6 +253,9 @@ func parseCommand(args []string) (command, error) {
 	if err := json.Unmarshal(data, &c); err != nil {
 		return command{}, err
 	}
+	if err := c.flattenDNS(fields); err != nil {
+		return command{}, err
+	}
 	fs := flag.NewFlagSet("domain-gateway "+args[0], flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	mode := fs.String("mode", "tsnet", "transport: tsnet or tailscaled")
@@ -203,12 +271,24 @@ func parseCommand(args []string) (command, error) {
 	fs.StringVar(&c.TSNet.AuthKey, "tsnet-auth-key", c.TSNet.AuthKey, "tsnet auth key")
 	fs.StringVar(&c.TSNet.ControlURL, "tsnet-control-url", c.TSNet.ControlURL, "tsnet coordination server URL")
 	tags := fs.String("tsnet-tags", strings.Join(c.TSNet.Tags, ","), "comma-separated tsnet tags")
+	sliceIndex := fs.Int("slice-index", -1, "dns role: this node's dns.slice.index, so DNS nodes can share one config file")
 	bootstrap := fs.Bool("bootstrap", false, "dns role with sync: allocate from an empty database without a peer (a new cluster's first node only)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return command{}, err
 	}
 	if *mode != "tsnet" && *mode != "tailscaled" {
 		return command{}, fmt.Errorf("invalid -mode %q (want tsnet or tailscaled)", *mode)
+	}
+	if *sliceIndex >= 0 {
+		if c.Slice == nil || c.Slice.Count == 0 {
+			return command{}, fmt.Errorf("-slice-index needs dns.slice.count in the config")
+		}
+		slice := *c.Slice
+		slice.Index = *sliceIndex
+		c.Slice = &slice
+	}
+	if args[0] != "dns" && c.DNS != nil {
+		return command{}, fmt.Errorf("the dns section is only valid for the dns role")
 	}
 	if c.AllocationLease != "" {
 		lease, err := time.ParseDuration(c.AllocationLease)
@@ -221,7 +301,7 @@ func parseCommand(args []string) (command, error) {
 	}
 	if c.Slice != nil {
 		if args[0] != "dns" {
-			return command{}, fmt.Errorf("slice is only valid for the dns role")
+			return command{}, fmt.Errorf("dns.slice is only valid for the dns role")
 		}
 		if err := c.Slice.Validate(); err != nil {
 			return command{}, err
@@ -232,7 +312,7 @@ func parseCommand(args []string) (command, error) {
 	}
 	if c.Sync != nil {
 		if args[0] != "dns" {
-			return command{}, fmt.Errorf("sync is only valid for the dns role")
+			return command{}, fmt.Errorf("dns.sync is only valid for the dns role")
 		}
 		if err := c.Sync.validate(); err != nil {
 			return command{}, err
