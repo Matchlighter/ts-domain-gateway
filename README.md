@@ -255,6 +255,15 @@ self-check, since the routes are advertised by tailscaled itself.
 When a name resolves to several backend addresses, egress tries each in turn
 until one connects.
 
+## Code layout
+- `internal/domain`: grants, allocation, slices, peer sync, PTR lookup and the
+  egress proxy. No Tailscale imports.
+- `internal/dnsudp`: DNS wire handling.
+- `internal/platform`: the interfaces the core needs from the overlay
+  (identity, node inventory, DNS settings, node tags, dataplane).
+- `internal/tailscale`: those interfaces for Tailscale and Headscale, over an
+  embedded tsnet node or a host tailscaled.
+
 ## Running
 
 Domain-Gateway is composed of two services: DNS and Gateway/Egress.

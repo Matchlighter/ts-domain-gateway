@@ -19,8 +19,8 @@ import (
 	"strings"
 	"time"
 
-	"tailscale.com/ipn"
-	"tailscale.com/ipn/ipnstate"
+	"github.com/matchlighter/headscale-domain-proxies/internal/platform"
+	"github.com/matchlighter/headscale-domain-proxies/internal/tailscale"
 )
 
 type config struct {
@@ -483,81 +483,6 @@ func egressPTRResolverInterface(c config) (string, error) {
 	return egressResolverInterface(c.Egress.PTRResolverInterface)
 }
 
-func prefixesContainResolver(prefixes []netip.Prefix, resolver string) bool {
-	host, _, err := net.SplitHostPort(resolver)
-	if err != nil {
-		return false
-	}
-	address, err := netip.ParseAddr(host)
-	if err != nil {
-		return false
-	}
-	for _, prefix := range prefixes {
-		if prefix.Contains(address) {
-			return true
-		}
-	}
-	return false
-}
-
-func peerRoutesContainResolver(status *ipnstate.Status, resolver string) bool {
-	if status == nil {
-		return false
-	}
-	for _, peer := range status.Peer {
-		if peer != nil && peer.PrimaryRoutes != nil && prefixesContainResolver(peer.PrimaryRoutes.AsSlice(), resolver) {
-			return true
-		}
-	}
-	return false
-}
-
-// tailnetResolver identifies a resolver from the control-plane's current
-// Tailnet membership instead of assuming Tailscale's default address ranges.
-// This supports Headscale deployments with custom IP prefixes.
-func tailnetResolver(status *ipnstate.Status, resolver string) bool {
-	if status == nil {
-		return false
-	}
-	host, _, err := net.SplitHostPort(resolver)
-	if err != nil {
-		return false
-	}
-	address, err := netip.ParseAddr(host)
-	if err != nil {
-		return false
-	}
-	if status.Self != nil {
-		for _, candidate := range status.Self.TailscaleIPs {
-			if candidate == address {
-				return true
-			}
-		}
-	}
-	for _, candidate := range status.TailscaleIPs {
-		if candidate == address {
-			return true
-		}
-	}
-	for _, peer := range status.Peer {
-		if peer == nil {
-			continue
-		}
-		for _, candidate := range peer.TailscaleIPs {
-			if candidate == address {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// autoUsesTailnet recognizes control-plane Tailnet node addresses and
-// peer-advertised subnets. Other resolvers deliberately remain host-routable.
-func autoUsesTailnet(status *ipnstate.Status, resolver string) bool {
-	return tailnetResolver(status, resolver) || peerRoutesContainResolver(status, resolver)
-}
-
 // egressPTRResolver parses ptr_resolver. configured is false when it is unset,
 // which keeps each transport's default PTR path.
 func egressPTRResolver(c config) ([]domain.PTRTarget, bool, error) {
@@ -634,49 +559,23 @@ func configPath(args []string) (string, error) {
 	return filepath.Clean(path), nil
 }
 
+// openPlatform opens the selected Tailscale transport. It never falls back
+// from one transport to the other.
+func openPlatform(ctx context.Context, c config, transport string, role string) (platform.Platform, error) {
+	return tailscale.Open(ctx, tailscale.Options{
+		Mode:          transport,
+		Socket:        c.TailscaledSocket,
+		TSNet:         tailscale.TSNetOptions{Dir: c.TSNet.Dir, Hostname: c.TSNet.Hostname, AuthKey: c.TSNet.AuthKey, ControlURL: c.TSNet.ControlURL, Tags: c.TSNet.Tags},
+		GatewayListen: c.GatewayListen,
+		NeedSelfAddr:  role == "dns",
+		AcceptRoutes:  role == "egress",
+	})
+}
+
 func runEgress(ctx context.Context, c config, transport string) {
-	if transport == "tailscaled" {
-		tailnet, err := openTailnetTransport(ctx, c, transport, false)
-		if err != nil {
-			log.Fatal(err)
-		}
-		if tailnet.NodeConfigErr != nil {
-			log.Printf("domain-gateway: gateway NodeAttr unavailable: %v", tailnet.NodeConfigErr)
-		}
-		resolver, systemResolver, err := egressBackendResolver(c, tailnet.NodeConfig)
-		if err != nil {
-			log.Fatal(err)
-		}
-		gs, err := egressGateways(c, resolver, systemResolver)
-		if err != nil {
-			log.Fatal(err)
-		}
-		s := &domain.Service{Identity: tailnet.Identity, Gateways: gs, SystemResolver: func(context.Context) (string, error) { return systemUpstream() }}
-		if targets, configured, err := egressPTRResolver(c); err != nil {
-			log.Fatal(err)
-		} else if configured {
-			// The host routes tailnet addresses through tailscaled, so every
-			// entry, tags included, is dialed from the host network.
-			endpoints := &domain.PTREndpoints{Targets: targets, Nodes: tailnet.Nodes, DNS: tailnet.DNS}
-			logEmptyPTRTargets(ctx, endpoints)
-			dialer := net.Dialer{}
-			s.PTRLookup = newPTRResolver(endpoints.Resolve, func(ctx context.Context, network string, endpoint domain.PTREndpoint) (net.Conn, error) {
-				return dialer.DialContext(ctx, network, endpoint.Address)
-			}).Lookup
-		}
-		if err := s.ServeTCP(ctx, c.GatewayListen); err != nil {
-			log.Fatal(err)
-		}
-		return
-	}
-	// The selected tsnet transport never falls back to the host daemon.
-	tailnet, err := openTailnetTransport(ctx, c, transport, false)
+	overlay, err := openPlatform(ctx, c, transport, "egress")
 	if err != nil {
 		log.Fatal(err)
-	}
-	server, client := tailnet.Server, tailnet.Client
-	if _, err := client.EditPrefs(ctx, &ipn.MaskedPrefs{Prefs: ipn.Prefs{RouteAll: true}, RouteAllSet: true}); err != nil {
-		log.Fatalf("userspace gateway cannot accept tailnet subnet routes: %v", err)
 	}
 	upstreamResolverInterface, err := egressUpstreamResolverInterface(c)
 	if err != nil {
@@ -686,28 +585,12 @@ func runEgress(ctx context.Context, c config, transport string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	hostDialer := net.Dialer{}
-	resolverDialFor := func(resolverInterface string) domain.ResolverDial {
-		return func(ctx context.Context, network, address string) (net.Conn, error) {
-			switch resolverInterface {
-			case "tailnet":
-				return server.Dial(ctx, network, address)
-			case "host":
-				return hostDialer.DialContext(ctx, network, address)
-			}
-			status, err := client.Status(ctx)
-			if err == nil && autoUsesTailnet(status, address) {
-				return server.Dial(ctx, network, address)
-			}
-			return hostDialer.DialContext(ctx, network, address)
-		}
+	resolverDial := overlay.Net.ResolverDial(upstreamResolverInterface)
+	ptrResolverDial := overlay.Net.ResolverDial(ptrResolverInterface)
+	if overlay.NodeConfigErr != nil {
+		log.Printf("domain-gateway: gateway NodeAttr unavailable: %v", overlay.NodeConfigErr)
 	}
-	resolverDial := resolverDialFor(upstreamResolverInterface)
-	ptrResolverDial := resolverDialFor(ptrResolverInterface)
-	if tailnet.NodeConfigErr != nil {
-		log.Printf("domain-gateway: gateway NodeAttr unavailable: %v", tailnet.NodeConfigErr)
-	}
-	backendResolver, systemResolver, err := egressBackendResolver(c, tailnet.NodeConfig)
+	backendResolver, systemResolver, err := egressBackendResolver(c, overlay.NodeConfig)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -715,30 +598,32 @@ func runEgress(ctx context.Context, c config, transport string) {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// Tag entries are overlay nodes: always dialed over the overlay. Other
+	// entries follow ptr_resolver_interface.
 	ptrDial := func(ctx context.Context, network string, endpoint domain.PTREndpoint) (net.Conn, error) {
 		if endpoint.Tailnet {
-			return server.Dial(ctx, network, endpoint.Address)
+			return overlay.Net.Dial(ctx, network, endpoint.Address)
 		}
 		return ptrResolverDial(ctx, network, endpoint.Address)
 	}
-	var ptrLookup *domain.PTRResolver
-	if configured {
-		endpoints := &domain.PTREndpoints{Targets: targets, Nodes: tailnet.Nodes, DNS: tailnet.DNS}
+	var ptrLookup func(context.Context, netip.Addr) ([]string, error)
+	switch {
+	case configured:
+		endpoints := &domain.PTREndpoints{Targets: targets, Nodes: overlay.Inventory, DNS: overlay.DNS}
 		logEmptyPTRTargets(ctx, endpoints)
-		ptrLookup = newPTRResolver(endpoints.Resolve, ptrDial)
-	} else {
+		ptrLookup = newPTRResolver(endpoints.Resolve, ptrDial).Lookup
+	case overlay.Net.Userspace():
 		// Unset keeps the original behavior: the advertised resolvers as read
 		// at startup. "auto" reads them live instead.
-		dnsConfig, err := tailnet.DNS.DNSConfig(ctx)
+		dnsConfig, err := overlay.DNS.DNSConfig(ctx)
 		if err != nil {
 			log.Fatal("userspace gateway requires egress.ptr_resolver or an advertised Tailscale DNS resolver")
 		}
 		var dnsResolvers []string
-		for _, resolver := range dnsConfig.Resolvers {
-			if resolver == nil || resolver.Addr == "" {
+		for _, addr := range dnsConfig.Resolvers {
+			if addr == "" {
 				continue
 			}
-			addr := resolver.Addr
 			if _, _, err := net.SplitHostPort(addr); err != nil {
 				addr = net.JoinHostPort(addr, "53")
 			}
@@ -747,14 +632,16 @@ func runEgress(ctx context.Context, c config, transport string) {
 		if len(dnsResolvers) == 0 {
 			log.Fatal("userspace gateway requires egress.ptr_resolver or an advertised Tailscale DNS resolver")
 		}
-		ptrLookup = newPTRResolver(staticPTREndpoints(dnsResolvers), ptrDial)
+		ptrLookup = newPTRResolver(staticPTREndpoints(dnsResolvers), ptrDial).Lookup
 	}
+	// Unset on the host network leaves PTRLookup nil: the host's resolver.
 	gs, err := egressGateways(c, backendResolver, systemResolver)
 	if err != nil {
 		log.Fatal(err)
 	}
-	s := &domain.Service{Identity: tailnet.Identity, Gateways: gs, ResolverDial: resolverDial, SystemResolver: func(context.Context) (string, error) { return systemUpstream() }, PTRLookup: ptrLookup.Lookup}
-	if check := c.Egress.SelfCheck; check.enabled() {
+	s := &domain.Service{Identity: overlay.Identity, Gateways: gs, ResolverDial: resolverDial, SystemResolver: func(context.Context) (string, error) { return systemUpstream() }, PTRLookup: ptrLookup}
+	var check *domain.SelfCheck
+	if settings := c.Egress.SelfCheck; settings.enabled() && overlay.Net.Userspace() {
 		backend := func(context.Context) (string, error) { return backendResolver, nil }
 		checkDial := resolverDial
 		if systemResolver {
@@ -762,18 +649,23 @@ func runEgress(ctx context.Context, c config, transport string) {
 			checkDial = nil
 		}
 		name := ""
-		if check != nil {
-			name = check.Name
+		if settings != nil {
+			name = settings.Name
 		}
-		s.SelfCheck = &domain.SelfCheck{Check: domain.ResolverCheck(backend, checkDial, name), Interval: check.interval()}
+		check = &domain.SelfCheck{Check: domain.ResolverCheck(backend, checkDial, name), Interval: settings.interval()}
 	}
-	if err := s.ServeTSNetGateway(ctx, server); err != nil && err != context.Canceled {
+	prefixes := make([]netip.Prefix, 0)
+	for _, gateway := range gs {
+		prefixes = append(prefixes, gateway.Prefixes...)
+	}
+	handle := func(conn net.Conn, src, dst netip.AddrPort) { s.ProxyTCP(ctx, conn, src, dst) }
+	if err := overlay.Net.ServeSynthetic(ctx, prefixes, handle, check); err != nil && err != context.Canceled {
 		log.Fatal(err)
 	}
 }
 
 func runDNS(ctx context.Context, c config, transport string, bootstrap bool) {
-	tailnet, err := openTailnetTransport(ctx, c, transport, true)
+	tailnet, err := openPlatform(ctx, c, transport, "dns")
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -800,7 +692,7 @@ func runDNS(ctx context.Context, c config, transport string, bootstrap bool) {
 		store = &domain.Replicator{Store: sliceStore, Syncer: syncer}
 	}
 	s := &domain.Service{Identity: tailnet.Identity, Gateways: map[string]domain.Gateway{}, Allocations: alloc, Lifecycle: &domain.AllocationLifecycle{Allocator: alloc, Store: store, Lease: lease}, NameLimit: nameLimit(c)}
-	conn, err := tailnet.listenUDP(dnsListenAddress(c.Listen, tailnet.IP))
+	conn, err := tailnet.Net.ListenPacket("udp", dnsListenAddress(c.Listen, tailnet.Net.SelfAddr()))
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -818,7 +710,7 @@ func runDNS(ctx context.Context, c config, transport string, bootstrap bool) {
 					return dnsudp.Decision{Outcome: dnsudp.PTR}
 				}
 			}
-			if ips, tagged := domain.ResolveTags(ctx, question.Name, tailnet.Nodes); tagged {
+			if ips, tagged := domain.ResolveTags(ctx, question.Name, tailnet.Inventory); tagged {
 				if question.Type == dnsudp.TypeA && len(ips) > 0 {
 					if ip, err := netip.ParseAddr(ips[0]); err == nil {
 						return dnsudp.Decision{Outcome: dnsudp.Address, Address: ip}
@@ -865,7 +757,7 @@ func nameLimit(c config) *domain.NameLimit {
 // startSync serves this node's mappings to its DNS peers and pulls theirs.
 // A node whose database started empty gets SERVFAIL for new names until its
 // first pull, unless bootstrap marks it as a new cluster's first node.
-func startSync(ctx context.Context, c config, tailnet tailnetTransport, store *domain.SliceStore, lease time.Duration, bootstrap bool) *domain.Syncer {
+func startSync(ctx context.Context, c config, tailnet platform.Platform, store *domain.SliceStore, lease time.Duration, bootstrap bool) *domain.Syncer {
 	store.RequireSync()
 	if bootstrap {
 		if err := store.MarkSynced(ctx); err != nil {
@@ -873,22 +765,22 @@ func startSync(ctx context.Context, c config, tailnet tailnetTransport, store *d
 		}
 		log.Print("domain-gateway: -bootstrap: allocating without a first pull from a peer")
 	}
-	// tsnet listens only on the tailnet; tailscaled mode binds the node's
-	// tailnet address so peers cannot reach it from another interface.
+	// A userspace dataplane listens only on the tailnet; on the host, bind
+	// the node's tailnet address so peers cannot reach it another way.
 	address := ":" + strconv.Itoa(c.Sync.port())
-	if tailnet.Server == nil {
-		address = net.JoinHostPort(tailnet.IP.String(), strconv.Itoa(c.Sync.port()))
+	if !tailnet.Net.Userspace() {
+		address = net.JoinHostPort(tailnet.Net.SelfAddr().String(), strconv.Itoa(c.Sync.port()))
 	}
-	listener, err := tailnet.listenTCP(address)
+	listener, err := tailnet.Net.Listen("tcp", address)
 	if err != nil {
 		log.Fatalf("peer sync listener: %v", err)
 	}
 	syncer := &domain.Syncer{
 		Store:    store,
 		PeerTag:  c.Sync.PeerTag,
-		Peers:    domain.TaggedPeers(tailnet.Nodes, c.Sync.PeerTag, []netip.Addr{tailnet.IP}, c.Sync.port()),
+		Peers:    domain.TaggedPeers(tailnet.Inventory, c.Sync.PeerTag, []netip.Addr{tailnet.Net.SelfAddr()}, c.Sync.port()),
 		Tags:     tailnet.Tags,
-		Dial:     tailnet.dial,
+		Dial:     tailnet.Net.Dial,
 		Interval: c.Sync.interval(),
 		Lease:    lease,
 	}

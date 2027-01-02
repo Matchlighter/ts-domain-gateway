@@ -87,13 +87,3 @@ func TestReadmePolicyDomainGrantUsesIPPortPolicy(t *testing.T) {
 	}
 	t.Fatal("README policy has no domain gateway grant")
 }
-
-func TestAuthKeyDoesNotAdvertiseTags(t *testing.T) {
-	server, err := newTSNet(config{TSNet: tsnetConfig{Dir: t.TempDir(), AuthKey: "tskey-auth-test", Tags: []string{"tag:dns"}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(server.AdvertiseTags) != 0 {
-		t.Fatalf("auth-key node must not request tags: %v", server.AdvertiseTags)
-	}
-}

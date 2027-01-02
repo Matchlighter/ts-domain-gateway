@@ -1,4 +1,4 @@
-package main
+package tailscale
 
 import (
 	"os"
@@ -53,5 +53,32 @@ func TestHasPersistedLogin(t *testing.T) {
 				t.Fatalf("hasPersistedLogin = %v, %v; want %v", got, err, test.want)
 			}
 		})
+	}
+}
+
+func TestNewTSNetUsesNestedConfiguration(t *testing.T) {
+	dir := t.TempDir()
+	server, err := newTSNet(TSNetOptions{
+		Dir:        dir,
+		Hostname:   "domain-dns",
+		AuthKey:    "tskey-auth-test",
+		ControlURL: "https://headscale.example.test",
+		Tags:       []string{"tag:dns"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if server.Dir != dir || server.Hostname != "domain-dns" || server.AuthKey != "tskey-auth-test" || server.ControlURL != "https://headscale.example.test" || server.AdvertiseTags != nil {
+		t.Fatalf("server = %+v", server)
+	}
+}
+
+func TestAuthKeyDoesNotAdvertiseTags(t *testing.T) {
+	server, err := newTSNet(TSNetOptions{Dir: t.TempDir(), AuthKey: "tskey-auth-test", Tags: []string{"tag:dns"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(server.AdvertiseTags) != 0 {
+		t.Fatalf("auth-key node must not request tags: %v", server.AdvertiseTags)
 	}
 }

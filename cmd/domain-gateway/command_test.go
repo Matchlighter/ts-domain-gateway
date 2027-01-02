@@ -12,8 +12,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"tailscale.com/ipn/ipnstate"
 )
 
 func TestParseCommandSeparatesRoleTransportAndConfig(t *testing.T) {
@@ -167,31 +165,6 @@ func TestPTRLookupUsesSelectedDialer(t *testing.T) {
 	}
 }
 
-func TestAutoUsesTailnetForControlPlaneAddresses(t *testing.T) {
-	status := &ipnstate.Status{TailscaleIPs: []netip.Addr{netip.MustParseAddr("10.77.0.2")}, Self: &ipnstate.PeerStatus{TailscaleIPs: []netip.Addr{netip.MustParseAddr("fd00:1234::2")}}}
-	for _, resolver := range []string{"10.77.0.2:53", "[fd00:1234::2]:53"} {
-		if !autoUsesTailnet(status, resolver) {
-			t.Fatalf("auto did not select tailnet for control-plane address %q", resolver)
-		}
-	}
-	if autoUsesTailnet(status, "100.72.95.65:53") {
-		t.Fatal("auto selected tailnet for an address absent from the current Tailnet")
-	}
-}
-
-func TestPrefixesContainResolver(t *testing.T) {
-	routes := []netip.Prefix{netip.MustParsePrefix("10.1.2.0/24")}
-	if !prefixesContainResolver(routes, "10.1.2.8:53") {
-		t.Fatal("resolver inside route was not detected")
-	}
-	if prefixesContainResolver(routes, "10.1.3.8:53") {
-		t.Fatal("resolver outside route was detected")
-	}
-	if prefixesContainResolver(routes, "resolver.example:53") {
-		t.Fatal("hostname resolver was detected as a routed IP")
-	}
-}
-
 func TestParseCommandAcceptsHuJSON(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.hujson")
 	data := []byte(`{
@@ -217,23 +190,6 @@ func TestParseCommandRejectsLegacyTopLevelTSNetConfiguration(t *testing.T) {
 	}
 	if _, err := parseCommand([]string{"dns", "-config", path}); err == nil || !strings.Contains(err.Error(), "no longer supported") {
 		t.Fatal("legacy top-level tsnet configuration was accepted")
-	}
-}
-
-func TestNewTSNetUsesNestedConfiguration(t *testing.T) {
-	dir := t.TempDir()
-	server, err := newTSNet(config{TSNet: tsnetConfig{
-		Dir:        dir,
-		Hostname:   "domain-dns",
-		AuthKey:    "tskey-auth-test",
-		ControlURL: "https://headscale.example.test",
-		Tags:       []string{"tag:dns"},
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if server.Dir != dir || server.Hostname != "domain-dns" || server.AuthKey != "tskey-auth-test" || server.ControlURL != "https://headscale.example.test" || server.AdvertiseTags != nil {
-		t.Fatalf("server = %+v", server)
 	}
 }
 

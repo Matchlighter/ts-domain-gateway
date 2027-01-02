@@ -29,7 +29,10 @@ func (s *Service) ServeTCP(ctx context.Context, listen string) error {
 		go s.proxy(ctx, c)
 	}
 }
-func originalDestination(c *net.TCPConn) (netip.Addr, uint16, bool) {
+
+// OriginalDestination returns the address a REDIRECTed connection was
+// sent to, from SO_ORIGINAL_DST.
+func OriginalDestination(c *net.TCPConn) (netip.Addr, uint16, bool) {
 	raw, err := c.SyscallConn()
 	if err != nil {
 		return netip.Addr{}, 0, false
@@ -59,7 +62,7 @@ func (s *Service) proxy(ctx context.Context, client net.Conn) {
 		return
 	}
 	src, _ := netip.ParseAddrPort(client.RemoteAddr().String())
-	dst, port, ok := originalDestination(tcp)
+	dst, port, ok := OriginalDestination(tcp)
 	if !ok {
 		return
 	}
